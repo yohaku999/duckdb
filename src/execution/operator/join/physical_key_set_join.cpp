@@ -157,7 +157,7 @@ OperatorResultType PhysicalKeySetJoin::ExecuteInternal(ExecutionContext &context
 	state.executor.Execute(input, state.input_keys);
 	auto validity = state.input_keys.data[0].Validity();
 	std::fill_n(state.matches, input.size(), false);
-	const auto found_count = gstate.keys->LookupGroups(state.input_keys, state.lookup, state.found);
+	const auto found_count = gstate.keys->LookupGroups(state.input_keys, state.lookup, state.found, false);
 	for (idx_t i = 0; i < found_count; i++) {
 		const auto row = state.found.get_index(i);
 		state.matches[row] = validity.IsValid(row);

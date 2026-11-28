@@ -1050,7 +1050,7 @@ void GroupedAggregateHashTable::InitializeLookupState(AggregateHTLookupState &lo
 }
 
 idx_t GroupedAggregateHashTable::LookupGroups(DataChunk &groups, AggregateHTLookupState &lookup_state,
-                                              SelectionVector &found_groups_out) const {
+                                              SelectionVector &found_groups_out, bool sort_results) const {
 	D_ASSERT(groups.ColumnCount() + 1 == layout_ptr->ColumnCount());
 	const auto chunk_size = groups.size();
 	if (chunk_size == 0) {
@@ -1122,7 +1122,9 @@ idx_t GroupedAggregateHashTable::LookupGroups(DataChunk &groups, AggregateHTLook
 	if (iteration_count == capacity && remaining_count > 0) {
 		throw InternalException("Maximum outer iteration count reached in GroupedAggregateHashTable lookup");
 	}
-	std::sort(found_groups_out.data(), found_groups_out.data() + found_count);
+	if (sort_results) {
+		std::sort(found_groups_out.data(), found_groups_out.data() + found_count);
+	}
 	return found_count;
 }
 
