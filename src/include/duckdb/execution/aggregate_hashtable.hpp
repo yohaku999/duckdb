@@ -134,6 +134,10 @@ public:
 	                         SelectionVector &new_groups_out);
 	idx_t FindOrCreateGroups(DataChunk &groups, Vector &addresses_out, SelectionVector &new_groups_out);
 	void FindOrCreateGroups(DataChunk &groups, Vector &addresses_out);
+	//! Inserts distinct keys without returning group addresses. Requires a table with no aggregates.
+	void InsertGroups(DataChunk &groups);
+	//! Merges distinct keys without combining aggregate states. Both tables must have no aggregates.
+	void CombineGroups(GroupedAggregateHashTable &other);
 	//! Finds existing groups without changing the hash table. Returns the number of matches and writes input-row
 	//! indexes to found_groups_out. Matching row addresses are stored at their input-row indexes in state.addresses.
 	//! Results are sorted by input-row index unless sort_results is false.
@@ -285,8 +289,13 @@ private:
 	                               bool ht_offsets_valid);
 
 	//! Does the actual group matching / creation
+	template <bool RETURN_ADDRESSES>
 	idx_t FindOrCreateGroupsInternal(DataChunk &groups, Vector &group_hashes, Vector &addresses,
 	                                 SelectionVector &new_groups);
+	template <bool COMBINE_AGGREGATES>
+	void CombineInternal(GroupedAggregateHashTable &other);
+	template <bool COMBINE_AGGREGATES>
+	void CombineInternal(TupleDataCollection &other_data, optional_ptr<atomic<idx_t>> combined_chunks);
 	void InitializeLookupState(AggregateHTLookupState &lookup_state) const;
 
 	//! Verify the pointer table of the HT

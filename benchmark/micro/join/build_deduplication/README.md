@@ -45,16 +45,19 @@ IN, Bloom and prefix-range filters and perfect hash join are not used by the new
 operator. The controlled cases isolate the key-set comparison, while the natural
 cases also measure these differences from the generic join path.
 
-The existing CI compares the improved physical prefilter (Base, approach 3)
-against direct key-set lookup (PR, approach 4), using the same 43 workloads.
+The current CI compares direct key-set lookup with sorting already disabled
+(Base, approach 4) against its key-only insertion and merge path (PR), using the
+same 43 workloads. The new path omits unused addresses for newly inserted keys
+and skips aggregate-state initialization and combination. Existing-key addresses
+needed by the internal row matcher are still materialized as scratch data.
 Neither logical nor off mode is timed in this run. The existing Regression
 matrix is restricted to Micro for this experiment. The standard Micro job uses
 two threads and a 6.5 GiB memory limit.
 
 For this fork experiment only, Main's existing `OVERRIDE_JOBS` selects the
 required release/relassert builds and regression jobs. Its `base_hash` pins the
-comparison to `667be65779c318f5f426159793230f5aa80ca308`, the improved physical
-prefilter.
+comparison to `9de382cb66333fdecacc8759228a2f39d59efc82`, the direct key-set join
+with lookup-result sorting disabled.
 The Regression workflow honors an explicit base hash on fork pushes as well.
 These experiment-specific CI selections should be removed before an upstream PR.
 

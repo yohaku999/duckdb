@@ -38,7 +38,7 @@ public:
 class KeySetJoinLocalState : public LocalSinkState {
 public:
 	KeySetJoinLocalState(ClientContext &context, const PhysicalKeySetJoin &op, KeySetJoinGlobalState &gstate)
-	    : executor(context, op.conditions[0].GetRHS()), addresses(LogicalType::POINTER) {
+	    : executor(context, op.conditions[0].GetRHS()) {
 		vector<LogicalType> types {op.conditions[0].GetRHS().GetReturnType()};
 		input_keys.Initialize(BufferAllocator::Get(context), types);
 		keys = make_uniq<GroupedAggregateHashTable>(context, BufferAllocator::Get(context), types);
@@ -49,7 +49,6 @@ public:
 
 	ExpressionExecutor executor;
 	DataChunk input_keys;
-	Vector addresses;
 	unique_ptr<GroupedAggregateHashTable> keys;
 	unique_ptr<JoinFilterLocalState> filter_state;
 	bool has_null = false;
@@ -79,7 +78,7 @@ SinkResultType PhysicalKeySetJoin::Sink(ExecutionContext &context, DataChunk &ch
 			}
 		}
 	}
-	lstate.keys->FindOrCreateGroups(lstate.input_keys, lstate.addresses);
+	lstate.keys->InsertGroups(lstate.input_keys);
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -92,7 +91,7 @@ SinkCombineResultType PhysicalKeySetJoin::Combine(ExecutionContext &context, Ope
 		if (!gstate.keys) {
 			gstate.keys = std::move(lstate.keys);
 		} else {
-			gstate.keys->Combine(*lstate.keys);
+			gstate.keys->CombineGroups(*lstate.keys);
 			lstate.keys.reset();
 		}
 		if (filter_pushdown) {
