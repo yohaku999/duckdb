@@ -23,7 +23,8 @@ The workloads cover:
 - Build sizes of 200,000 and 20,000,000 at the same N/NDV ratio of 200, plus
   100,000 and 4,000,000 Probe rows at fixed Build size and NDV.
 - Representative cases with the normal optimizer. Controlled cases disable
-  Build-side swapping and perfect hash joins to isolate the general hash path.
+  Build-side swapping. The existing perfect integer join is INNER-only in this
+  checkout; `perfect_ht_threshold` controls aggregate planning, not join lookup.
 
 Probe keys alternate matching and nonmatching values. All three modes must
 produce the same independently specified count. In the current `physical` mode,
@@ -45,19 +46,42 @@ IN, Bloom and prefix-range filters and perfect hash join are not used by the new
 operator. The controlled cases isolate the key-set comparison, while the natural
 cases also measure these differences from the generic join path.
 
-The current CI compares direct key-set lookup with sorting already disabled
-(Base, approach 4) against its key-only insertion and merge path (PR), using the
-same 43 workloads. The new path omits unused addresses for newly inserted keys
-and skips aggregate-state initialization and combination. Existing-key addresses
-needed by the internal row matcher are still materialized as scratch data.
-Neither logical nor off mode is timed in this run. The existing Regression
-matrix is restricted to Micro for this experiment. The standard Micro job uses
-two threads and a 6.5 GiB memory limit.
+The Micro job compares `b15d8a65b71d134c0b9ff5a36ded0ab80d59f03d` against the
+current commit with diagnostic counters disabled, using the same 43 workloads.
+The standard Micro job uses two threads and a 6.5 GiB memory limit.
+
+A separate **Join deduplication diagnostics** job uses the same current release
+artifact and ordinary `.benchmark` files to compare approach 3 (`prefilter`) and
+approach 4 (`keyset`) within one binary. `DUCKDB_JOIN_DEDUP_BACKEND=prefilter`
+selects the preceding prefilter path. `DUCKDB_JOIN_DEDUP_PROFILE=1` enables
+thread-local phase counters; both variables are experiment-only and unset in the
+regular Micro job.
+
+The diagnostic driver, `scripts/regression/profile_join_deduplication.py`, does
+not replace the benchmark runner. It invokes that runner for cyclic SEMI, ANTI
+and MARK workloads at NDV 10, 1,000 and 24,000 with one and two threads. Additional
+NDV-10 `.benchmark` files disable join-filter pushdown to check whether SEMI's
+probe filtering explains differences from ANTI/MARK. Data loading stays outside
+the timed query, and the native runner still verifies each result.
+
+Uninstrumented total times come from two alternating batches of five hot runs
+per backend. Counters are collected separately with one warmup and five hot
+runs, including Build key evaluation, hash computation, prefilter or set
+insertion, saved-row counts, merge, index construction, Probe lookup, result
+construction and dictionary/constant probe activation. Actual Probe input rows
+are recorded as well. Counter durations sum elapsed worker-call times, so they
+are not wall-clock query latency with two threads. Subphases overlap their
+parent totals; finalize setup can include synchronous index construction.
+
+`summary.md` appears in the diagnostic job summary. Raw logs and `summary.json`
+are uploaded in the `join-dedup-diagnostics` artifact. Instrumentation overhead
+can be checked against the separate uninstrumented totals. These diagnostics
+locate work; they are not an additional performance gate.
 
 For this fork experiment only, Main's existing `OVERRIDE_JOBS` selects the
 required release/relassert builds and regression jobs. Its `base_hash` pins the
-comparison to `9de382cb66333fdecacc8759228a2f39d59efc82`, the direct key-set join
-with lookup-result sorting disabled.
+comparison to `b15d8a65b71d134c0b9ff5a36ded0ab80d59f03d`, the last uninstrumented
+key-set join.
 The Regression workflow honors an explicit base hash on fork pushes as well.
 These experiment-specific CI selections should be removed before an upstream PR.
 

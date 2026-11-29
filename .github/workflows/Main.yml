@@ -374,7 +374,7 @@ jobs:
       duckdb_commit: ${{ needs.prepare.outputs.duckdb_commit }}
       duckdb_version: ${{ needs.prepare.outputs.duckdb_version }}
       build_current_release: false
-      base_hash: 9de382cb66333fdecacc8759228a2f39d59efc82
+      base_hash: b15d8a65b71d134c0b9ff5a36ded0ab80d59f03d
       run_slow_tests: ${{ needs.prepare.outputs.run_slow_tests == 'true' }}
       runners: ${{ needs.prepare.outputs.runners }}
       runner_provider: ${{ needs.prepare.outputs.runner_provider }}

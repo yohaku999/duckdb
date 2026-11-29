@@ -18,6 +18,7 @@
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/optimizer/join_build_deduplication.hpp"
+#include "duckdb/execution/join_dedup_profile.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
 
@@ -790,6 +791,7 @@ static bool MarkJoinKeysHaveNull(DataChunk &keys, optional_ptr<bool> rows_with_n
 }
 
 void JoinHashTable::Build(PartitionedTupleDataAppendState &append_state, DataChunk &keys, DataChunk &payload) {
+	auto &diagnostics = JoinDedupTableProfile();
 	D_ASSERT(!finalized);
 	D_ASSERT(keys.size() == payload.size());
 	if (keys.size() == 0) {
@@ -871,13 +873,17 @@ void JoinHashTable::Build(PartitionedTupleDataAppendState &append_state, DataChu
 
 	// hash the keys and obtain an entry in the list
 	// note that we only hash the keys used in the equality comparison
-	Hash(keys, *current_sel, added_count, hash_values);
+	{
+		JoinDedupTimer timer(diagnostics, JoinDedupProfile::BUILD_HASH, added_count);
+		Hash(keys, *current_sel, added_count, hash_values);
+	}
 	if (use_build_deduplication && mark_join_info.correlated_types.empty() &&
 	    !mark_join_info.uncorrelated_condition_rows) {
 		if (!build_deduplication_cache) {
 			build_deduplication_cache = make_uniq<JoinBuildDeduplicationCache>(context);
 		}
 		if (build_deduplication_cache->IsEnabled()) {
+			JoinDedupTimer timer(diagnostics, JoinDedupProfile::BUILD_DEDUP, added_count);
 			// Selected hashes are stored at their original input indexes.
 			FlatVector::SetSize(hash_values, count_t(keys.size()));
 			added_count = build_deduplication_cache->Filter(keys.data[0], hash_values, *current_sel, added_count, sel);
@@ -896,7 +902,10 @@ void JoinHashTable::Build(PartitionedTupleDataAppendState &append_state, DataChu
 	hash_values.ToUnifiedFormat(append_state.chunk_state.vector_data.back().unified);
 
 	// We already called TupleDataCollection::ToUnifiedFormat, so we can AppendUnified here
-	sink_collection->AppendUnified(append_state, source_chunk, *current_sel, added_count);
+	{
+		JoinDedupTimer timer(diagnostics, JoinDedupProfile::BUILD_APPEND, added_count);
+		sink_collection->AppendUnified(append_state, source_chunk, *current_sel, added_count);
+	}
 }
 
 idx_t JoinHashTable::PrepareKeys(DataChunk &keys, vector<TupleDataVectorFormat> &vector_data,
@@ -1295,6 +1304,8 @@ void JoinHashTable::InitializePointerTable(idx_t entry_idx_from, idx_t entry_idx
 void JoinHashTable::Finalize(idx_t chunk_idx_from, idx_t chunk_idx_to, bool parallel,
                              optional_ptr<PrefixRangeFilter::BuildState> prefix_range_state,
                              bool prefix_range_parallel) {
+	JoinDedupProfile diagnostics {"prefilter", "index"};
+	JoinDedupTimer timer(diagnostics, JoinDedupProfile::INDEX_BUILD, 0);
 	// Pointer table should be allocated
 	D_ASSERT(hash_map.get());
 
@@ -1528,6 +1539,7 @@ bool JoinHashTable::TryProbeDictionary(ScanStructure &scan_structure, DataChunk 
 		kept += (ptr != nullptr);
 	}
 	scan_structure.count = kept;
+	JoinDedupTableProfile().Add(JoinDedupProfile::DICTIONARY_PROBE, 0, keys.size());
 	return true;
 }
 
@@ -1598,6 +1610,7 @@ bool JoinHashTable::TryProbeConstant(ScanStructure &scan_structure, DataChunk &k
 		}
 	}
 	scan_structure.count = kept;
+	JoinDedupTableProfile().Add(JoinDedupProfile::CONSTANT_PROBE, 0, keys.size());
 	return true;
 }
 

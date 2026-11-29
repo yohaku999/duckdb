@@ -19,6 +19,7 @@
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/optimizer/join_build_deduplication.hpp"
+#include "duckdb/execution/join_dedup_profile.hpp"
 
 namespace duckdb {
 static void RewriteJoinCondition(unique_ptr<Expression> &root_expr, idx_t offset) {
@@ -242,7 +243,8 @@ PhysicalOperator &PhysicalPlanGenerator::PlanComparisonJoin(LogicalComparisonJoi
 	bool prefer_range_joins = Settings::Get<PreferRangeJoinsSetting>(context);
 	prefer_range_joins = prefer_range_joins && can_iejoin;
 	if (has_equality && !prefer_range_joins) {
-		if (JoinBuildDeduplication::GetMode(context) == JoinBuildDeduplicationMode::PHYSICAL &&
+		if (!JoinDedupProfile::UsePrefilter() &&
+		    JoinBuildDeduplication::GetMode(context) == JoinBuildDeduplicationMode::PHYSICAL &&
 		    op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && recursive_cte_tables.empty() &&
 		    !Settings::Get<DebugForceExternalSetting>(context) &&
 		    (op.join_type == JoinType::SEMI || op.join_type == JoinType::ANTI || op.join_type == JoinType::MARK) &&

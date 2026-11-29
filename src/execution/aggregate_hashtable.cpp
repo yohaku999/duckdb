@@ -14,6 +14,7 @@
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/ht_entry.hpp"
+#include "duckdb/execution/join_dedup_profile.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/common/atomic.hpp"
 namespace duckdb {
@@ -978,14 +979,18 @@ idx_t GroupedAggregateHashTable::FindOrCreateGroupsInternal(DataChunk &groups, V
 		}
 
 		if (need_compare_count != 0) {
+			optional_ptr<JoinDedupProfile> diagnostics = RETURN_ADDRESSES ? nullptr : &JoinDedupKeySetProfile();
+			JoinDedupTimer prepare(diagnostics, JoinDedupProfile::BUILD_COMPARE_PREP, need_compare_count);
 			// Get the pointers to the rows that need to be compared
 			for (idx_t need_compare_idx = 0; need_compare_idx < need_compare_count; need_compare_idx++) {
 				const auto index = state.group_compare_vector.get_index_unsafe(need_compare_idx);
 				const auto &entry = entries[ht_offsets[index]];
 				addresses[index] = entry.GetPointer();
 			}
+			prepare.Finish();
 
 			// Perform group comparisons
+			JoinDedupTimer compare(diagnostics, JoinDedupProfile::BUILD_COMPARE, need_compare_count);
 			row_matcher.Match(state.group_chunk, state.partitioned_append_state.chunk_state.vector_data,
 			                  state.group_compare_vector, need_compare_count, addresses_v, &state.no_match_vector,
 			                  no_match_count);
@@ -1041,7 +1046,10 @@ idx_t GroupedAggregateHashTable::FindOrCreateGroups(DataChunk &groups, Vector &a
 void GroupedAggregateHashTable::InsertGroups(DataChunk &groups) {
 	D_ASSERT(layout_ptr->GetAggregates().empty());
 	D_ASSERT(!adaptivity.LookupsSkipped());
-	groups.Hash(state.hashes);
+	{
+		JoinDedupTimer timer(JoinDedupKeySetProfile(), JoinDedupProfile::BUILD_HASH, groups.size());
+		groups.Hash(state.hashes);
+	}
 	FindOrCreateGroupsInternal<false>(groups, state.hashes, state.addresses, state.new_groups);
 }
 
@@ -1065,6 +1073,7 @@ void GroupedAggregateHashTable::InitializeLookupState(AggregateHTLookupState &lo
 
 idx_t GroupedAggregateHashTable::LookupGroups(DataChunk &groups, AggregateHTLookupState &lookup_state,
                                               SelectionVector &found_groups_out, bool sort_results) const {
+	optional_ptr<JoinDedupProfile> diagnostics = sort_results ? nullptr : &JoinDedupKeySetProfile();
 	D_ASSERT(groups.ColumnCount() + 1 == layout_ptr->ColumnCount());
 	const auto chunk_size = groups.size();
 	if (chunk_size == 0) {
@@ -1072,7 +1081,10 @@ idx_t GroupedAggregateHashTable::LookupGroups(DataChunk &groups, AggregateHTLook
 	}
 	InitializeLookupState(lookup_state);
 
-	groups.Hash(lookup_state.hashes);
+	{
+		JoinDedupTimer timer(diagnostics, JoinDedupProfile::PROBE_HASH, chunk_size);
+		groups.Hash(lookup_state.hashes);
+	}
 	for (idx_t group_idx = 0; group_idx < groups.ColumnCount(); group_idx++) {
 		lookup_state.group_chunk.data[group_idx].Reference(groups.data[group_idx]);
 	}
@@ -1110,13 +1122,16 @@ idx_t GroupedAggregateHashTable::LookupGroups(DataChunk &groups, AggregateHTLook
 			    lookup_state.missing_vector, lookup_state.group_compare_vector, missing_count, compare_count);
 		}
 
+		JoinDedupTimer prepare(diagnostics, JoinDedupProfile::PROBE_COMPARE_PREP, compare_count);
 		for (idx_t compare_idx = 0; compare_idx < compare_count; compare_idx++) {
 			const auto index = lookup_state.group_compare_vector.get_index_unsafe(compare_idx);
 			addresses[index] = entries[ht_offsets[index]].GetPointer();
 		}
+		prepare.Finish();
 
 		idx_t no_match_count = 0;
 		if (compare_count > 0) {
+			JoinDedupTimer compare(diagnostics, JoinDedupProfile::PROBE_COMPARE, compare_count);
 			const auto match_count = lookup_state.row_matcher.Match(
 			    lookup_state.group_chunk, lookup_state.chunk_state.vector_data, lookup_state.group_compare_vector,
 			    compare_count, lookup_state.addresses, &lookup_state.no_match_vector, no_match_count);

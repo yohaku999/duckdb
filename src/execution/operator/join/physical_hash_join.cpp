@@ -13,6 +13,7 @@
 #include "duckdb/common/vector/dictionary_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/join_hashtable.hpp"
+#include "duckdb/execution/join_dedup_profile.hpp"
 #include "duckdb/execution/operator/aggregate/ungrouped_aggregate_state.hpp"
 #include "duckdb/execution/operator/join/perfect_hash_join_executor.hpp"
 #include "duckdb/execution/operator/join/physical_delim_join.hpp"
@@ -610,6 +611,7 @@ unique_ptr<JoinFilterLocalState> JoinFilterPushdownInfo::GetLocalState(JoinFilte
 
 class HashJoinLocalSinkState : public LocalSinkState {
 public:
+	JoinDedupProfile diagnostics {"prefilter", "sink"};
 	HashJoinLocalSinkState(const PhysicalHashJoin &op, ClientContext &context, HashJoinGlobalSinkState &gstate)
 	    : op(op), join_key_executor(context) {
 		auto &allocator = BufferAllocator::Get(context);
@@ -855,10 +857,12 @@ unique_ptr<JoinHashTable> PhysicalHashJoin::InitializeHashTable(ClientContext &c
 }
 
 unique_ptr<GlobalSinkState> PhysicalHashJoin::GetGlobalSinkState(ClientContext &context) const {
+	JoinDedupTimer setup(JoinDedupSetupProfile(false), JoinDedupProfile::GLOBAL_INIT, 0);
 	return make_uniq<HashJoinGlobalSinkState>(*this, context);
 }
 
 unique_ptr<LocalSinkState> PhysicalHashJoin::GetLocalSinkState(ExecutionContext &context) const {
+	JoinDedupTimer setup(JoinDedupSetupProfile(false), JoinDedupProfile::SINK_INIT, 0);
 	auto &gstate = sink_state->Cast<HashJoinGlobalSinkState>();
 	return make_uniq<HashJoinLocalSinkState>(*this, context.client, gstate);
 }
@@ -896,10 +900,13 @@ void JoinFilterPushdownInfo::Sink(DataChunk &chunk, JoinFilterLocalState &lstate
 SinkResultType PhysicalHashJoin::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &gstate = input.global_state.Cast<HashJoinGlobalSinkState>();
 	auto &lstate = input.local_state.Cast<HashJoinLocalSinkState>();
+	JoinDedupTimer total(lstate.diagnostics, JoinDedupProfile::SINK_TOTAL, chunk.size());
 
 	// resolve the join keys for the right chunk
+	JoinDedupTimer keys(lstate.diagnostics, JoinDedupProfile::BUILD_KEYS, chunk.size());
 	lstate.join_keys.Reset();
 	lstate.join_key_executor.Execute(chunk, lstate.join_keys);
+	keys.Finish();
 
 	if (filter_pushdown && !gstate.skip_filter_pushdown) {
 		filter_pushdown->Sink(lstate.join_keys, *lstate.local_filter_state);
@@ -934,6 +941,7 @@ void JoinFilterPushdownInfo::Combine(JoinFilterGlobalState &gstate, JoinFilterLo
 SinkCombineResultType PhysicalHashJoin::Combine(ExecutionContext &context, OperatorSinkCombineInput &input) const {
 	auto &gstate = input.global_state.Cast<HashJoinGlobalSinkState>();
 	auto &lstate = input.local_state.Cast<HashJoinLocalSinkState>();
+	JoinDedupTimer total(lstate.diagnostics, JoinDedupProfile::COMBINE_TOTAL, 0);
 
 	// Under deferred layout, a thread that never received a Sink chunk has no sink_collection to flush
 	const bool has_layout = lstate.append_state_initialised;
@@ -2016,6 +2024,8 @@ unique_ptr<DataChunk> JoinFilterPushdownInfo::Finalize(ClientContext &context, J
 
 SinkFinalizeType PhysicalHashJoin::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                             OperatorSinkFinalizeInput &input) const {
+	JoinDedupProfile diagnostics {"prefilter", "finalize"};
+	JoinDedupTimer timer(diagnostics, JoinDedupProfile::FINALIZE_SETUP, 0);
 	auto &sink = input.global_state.Cast<HashJoinGlobalSinkState>();
 	auto &ht = *sink.hash_table;
 
@@ -2171,6 +2181,7 @@ static bool CanUseCompressedProbe(const HashJoinGlobalSinkState &sink, const vec
 
 class HashJoinOperatorState : public CachingOperatorState {
 public:
+	JoinDedupProfile diagnostics {"prefilter", "probe"};
 	HashJoinOperatorState(ClientContext &context, const PhysicalHashJoin &op_p, HashJoinGlobalSinkState &sink)
 	    : op(op_p), probe_executor(context), scan_structure(*sink.hash_table, join_key_state) {
 	}
@@ -2220,6 +2231,7 @@ public:
 };
 
 unique_ptr<OperatorState> PhysicalHashJoin::GetOperatorState(ExecutionContext &context) const {
+	JoinDedupTimer setup(JoinDedupSetupProfile(false), JoinDedupProfile::PROBE_INIT, 0);
 	auto &allocator = BufferAllocator::Get(context.client);
 	auto &sink = sink_state->Cast<HashJoinGlobalSinkState>();
 	auto state = make_uniq<HashJoinOperatorState>(context.client, *this, sink);
@@ -2271,6 +2283,8 @@ void PhysicalHashJoin::InitializeOutputChunk(Allocator &allocator, DataChunk &ch
 OperatorResultType PhysicalHashJoin::ExecuteInternal(ExecutionContext &context, DataChunk &input, DataChunk &chunk,
                                                      GlobalOperatorState &gstate, OperatorState &state_p) const {
 	auto &state = state_p.Cast<HashJoinOperatorState>();
+	const auto new_probe_rows = state.scan_structure.is_null ? input.size() : 0;
+	JoinDedupTimer total(state.diagnostics, JoinDedupProfile::PROBE_TOTAL, new_probe_rows);
 	auto &sink = sink_state->Cast<HashJoinGlobalSinkState>();
 	D_ASSERT(sink.finalized);
 	D_ASSERT(!sink.scanned_data);
@@ -2315,10 +2329,13 @@ OperatorResultType PhysicalHashJoin::ExecuteInternal(ExecutionContext &context, 
 
 	if (state.scan_structure.is_null) {
 		// probe the HT, start by resolving the join keys for the left chunk
+		JoinDedupTimer keys(state.diagnostics, JoinDedupProfile::PROBE_KEYS, input.size());
 		state.lhs_join_keys.Reset();
 		state.probe_executor.Execute(input, state.lhs_join_keys);
+		keys.Finish();
 
 		// perform the actual probe
+		JoinDedupTimer lookup(state.diagnostics, JoinDedupProfile::PROBE_LOOKUP, input.size());
 		if (sink.external) {
 			sink.hash_table->ProbeAndSpill(state.scan_structure, state.lhs_join_keys, state.join_key_state,
 			                               state.probe_state, input, *sink.probe_spill, state.spill_state,
@@ -2329,6 +2346,7 @@ OperatorResultType PhysicalHashJoin::ExecuteInternal(ExecutionContext &context, 
 	}
 
 	// pass probe data and mapping to Next
+	JoinDedupTimer output(state.diagnostics, JoinDedupProfile::PROBE_OUTPUT, new_probe_rows);
 	state.lhs_probe_data.ReferenceColumns(input, lhs_probe_columns.col_idxs);
 	state.scan_structure.Next(state.lhs_join_keys, state.lhs_probe_data, chunk);
 
