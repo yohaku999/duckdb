@@ -42,20 +42,12 @@ def run_batch(runner, root, output, backend, threads, benchmark, label, profile)
         str(runs),
         f"--out={timings_path}",
     ]
-    process = subprocess.run(
-        command, env=environment, capture_output=True, text=True, timeout=600
-    )
+    process = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=600)
     (target / "stdout.txt").write_text(process.stdout)
     (target / "stderr.txt").write_text(process.stderr)
-    if process.returncode or any(
-        word in process.stderr for word in ("INCORRECT", "TIMEOUT")
-    ):
-        raise RuntimeError(
-            f"Diagnostic benchmark failed: {label}\n{process.stderr[-4000:]}"
-        )
-    timings = [
-        float(line) for line in timings_path.read_text().splitlines() if line.strip()
-    ]
+    if process.returncode or any(word in process.stderr for word in ("INCORRECT", "TIMEOUT")):
+        raise RuntimeError(f"Diagnostic benchmark failed: {label}\n{process.stderr[-4000:]}")
+    timings = [float(line) for line in timings_path.read_text().splitlines() if line.strip()]
     if len(timings) != runs:
         raise RuntimeError(f"Expected {runs} timings for {label}, got {len(timings)}")
     stages = defaultdict(lambda: {"ns": 0, "rows": 0, "calls": 0})
@@ -71,15 +63,11 @@ def run_batch(runner, root, output, backend, threads, benchmark, label, profile)
                 stages[key][metric] += value
     if not profile:
         if stages:
-            raise RuntimeError(
-                "Phase instrumentation unexpectedly enabled in timing run"
-            )
+            raise RuntimeError("Phase instrumentation unexpectedly enabled in timing run")
         return timings, None
     queries = stages["sink:sink_total"]["rows"] / BUILD_ROWS
     if queries != runs + 1:
-        raise RuntimeError(
-            f"Expected {runs + 1} profiled queries including warmup, got {queries} in {label}"
-        )
+        raise RuntimeError(f"Expected {runs + 1} profiled queries including warmup, got {queries} in {label}")
     if not stages["probe:probe_total"]["calls"]:
         raise RuntimeError(f"Missing probe counters in {label}")
     normalized = {
@@ -129,11 +117,7 @@ def main():
             print(f"Diagnosing {case_name}", flush=True)
             measurements = {backend: {"timings": []} for backend in BACKENDS}
             for batch in range(2):
-                order = (
-                    BACKENDS
-                    if (case_index + batch) % 2 == 0
-                    else tuple(reversed(BACKENDS))
-                )
+                order = BACKENDS if (case_index + batch) % 2 == 0 else tuple(reversed(BACKENDS))
                 for backend in order:
                     timings, _ = run_batch(
                         runner,
@@ -158,12 +142,8 @@ def main():
                     True,
                 )
                 measurements[backend]["phases"] = phases
-                measurements[backend]["profiled_median_ms"] = (
-                    statistics.median(profiled_timings) * 1000
-                )
-                measurements[backend]["median_ms"] = (
-                    statistics.median(measurements[backend].pop("timings")) * 1000
-                )
+                measurements[backend]["profiled_median_ms"] = statistics.median(profiled_timings) * 1000
+                measurements[backend]["median_ms"] = statistics.median(measurements[backend].pop("timings")) * 1000
             result = {
                 "join": join,
                 "ndv": ndv,
@@ -173,9 +153,7 @@ def main():
             }
             results.append(result)
             print("JOIN_DEDUP_CASE\t" + json.dumps(result), flush=True)
-            (output / "summary.json").write_text(
-                json.dumps({"notes": notes, "results": results}, indent=2)
-            )
+            (output / "summary.json").write_text(json.dumps({"notes": notes, "results": results}, indent=2))
 
     table = [
         "| JOIN | NDV | Threads | Filters | 3 ms | 4 ms | Change | Build worker 3/4 ms | Probe worker 3/4 ms | Probe rows 3/4 |",
@@ -183,18 +161,9 @@ def main():
     ]
     for result in results:
         old, new = (result["backends"][backend] for backend in BACKENDS)
-        build = [
-            entry["phases"]["sink:sink_total"]["worker_ms_per_query"]
-            for entry in (old, new)
-        ]
-        probe = [
-            entry["phases"]["probe:probe_total"]["worker_ms_per_query"]
-            for entry in (old, new)
-        ]
-        rows = [
-            entry["phases"]["probe:probe_total"]["rows_per_query"]
-            for entry in (old, new)
-        ]
+        build = [entry["phases"]["sink:sink_total"]["worker_ms_per_query"] for entry in (old, new)]
+        probe = [entry["phases"]["probe:probe_total"]["worker_ms_per_query"] for entry in (old, new)]
+        rows = [entry["phases"]["probe:probe_total"]["rows_per_query"] for entry in (old, new)]
         table.append(
             f"| {result['join']} | {result['ndv']} | {result['threads']} | {result['filters']} | "
             f"{old['median_ms']:.3f} | {new['median_ms']:.3f} | "
