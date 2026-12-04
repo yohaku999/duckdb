@@ -1,0 +1,9 @@
+# name: benchmark/micro/join/build_deduplication/ndv_sweep/anti_varchar_n2000000_p1000000_d1000000_cyclic_physical.benchmark
+# description: anti, varchar, NDV 1000000, physical
+# group: [join-build-deduplication-ndv-sweep]
+
+template benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in
+MODE=physical
+BUILD_EXPRESSION=lpad(CAST((i % 1000000) AS VARCHAR), 24, '0')
+PROBE_EXPRESSION=lpad(CAST((((i // 2 * 15485863) % 1000000) + (i % 2) * 1000000) AS VARCHAR), 24, '0')
+QUERY=SELECT count(*) FROM probe p ANTI JOIN build b USING (k)

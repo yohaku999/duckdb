@@ -253,7 +253,7 @@ PhysicalOperator &PhysicalPlanGenerator::PlanComparisonJoin(LogicalComparisonJoi
 			auto &condition = op.conditions[0];
 			if (condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL && !condition.GetLHS().IsVolatile() &&
 			    condition.GetRHS().GetExpressionClass() == ExpressionClass::BOUND_REF &&
-			    JoinBuildDeduplication::SupportsKey(condition.GetRHS().GetReturnType())) {
+			    JoinBuildDeduplication::SupportsGroupedKey(condition.GetRHS().GetReturnType())) {
 				return Make<PhysicalKeySetJoin>(op, left, right);
 			}
 		}

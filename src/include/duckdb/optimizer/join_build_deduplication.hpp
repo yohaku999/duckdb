@@ -22,6 +22,7 @@ class JoinBuildDeduplication {
 public:
 	static JoinBuildDeduplicationMode GetMode(ClientContext &context);
 	static bool SupportsKey(const LogicalType &type);
+	static bool SupportsGroupedKey(const LogicalType &type);
 	static void Optimize(unique_ptr<LogicalOperator> &op, ClientContext &context);
 };
 

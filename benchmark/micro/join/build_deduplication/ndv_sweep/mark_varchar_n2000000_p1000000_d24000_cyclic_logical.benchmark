@@ -1,0 +1,9 @@
+# name: benchmark/micro/join/build_deduplication/ndv_sweep/mark_varchar_n2000000_p1000000_d24000_cyclic_logical.benchmark
+# description: mark, varchar, NDV 24000, logical
+# group: [join-build-deduplication-ndv-sweep]
+
+template benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in
+MODE=logical
+BUILD_EXPRESSION=lpad(CAST((i % 24000) AS VARCHAR), 24, '0')
+PROBE_EXPRESSION=lpad(CAST((((i // 2 * 15485863) % 24000) + (i % 2) * 24000) AS VARCHAR), 24, '0')
+QUERY=SELECT sum(CASE WHEN k IN (SELECT k FROM build) THEN 1 ELSE 0 END) FROM probe

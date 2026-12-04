@@ -1,0 +1,23 @@
+# name: ${FILE_PATH}
+# description: ${DESCRIPTION}
+# group: [join-build-deduplication-ndv-sweep]
+
+name Join build deduplication NDV sweep
+group join-build-deduplication-ndv-sweep
+
+init
+SET VARIABLE join_build_deduplication = '${MODE}';
+SET enable_progress_bar = false;
+SET perfect_ht_threshold = 0;
+SET disabled_optimizers = 'build_side_probe_side';
+
+load
+CREATE TABLE build AS SELECT ${BUILD_EXPRESSION} AS k FROM range(2000000) t(i);
+CREATE TABLE probe AS SELECT ${PROBE_EXPRESSION} AS k FROM range(1000000) t(i);
+ANALYZE;
+
+run
+${QUERY}
+
+result I
+500000

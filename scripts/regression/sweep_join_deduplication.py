@@ -1,0 +1,264 @@
+"""Compare approaches 1, 3 and 4 using checked-in native .benchmark files."""
+
+import argparse
+import csv
+import json
+import math
+import os
+import statistics
+import subprocess
+import tempfile
+from pathlib import Path
+
+from benchmark import create_isolated_benchmark_root, find_extension_directory
+
+
+BUILD_ROWS = 2_000_000
+PROBE_ROWS = 1_000_000
+NDVS = (10, 24_000, 48_000, 96_000, 128_000, 192_000, 256_000, 512_000, 1_000_000, 1_500_000, 2_000_000)
+KEY_TYPES = ("bigint", "varchar")
+JOINS = ("semi", "anti", "mark")
+METHODS = ("one", "three", "four")
+MODES = {"one": "logical", "three": "physical", "four": "physical"}
+BACKENDS = {"one": "keyset", "three": "prefilter", "four": "keyset"}
+BENCHMARK_DIRECTORY = Path("benchmark/micro/join/build_deduplication/ndv_sweep")
+TEMPLATE = "benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in"
+QUERIES = {
+    "semi": "SELECT count(*) FROM probe p SEMI JOIN build b USING (k)",
+    "anti": "SELECT count(*) FROM probe p ANTI JOIN build b USING (k)",
+    "mark": "SELECT sum(CASE WHEN k IN (SELECT k FROM build) THEN 1 ELSE 0 END) FROM probe",
+}
+
+
+def benchmark_path(join, key_type, ndv, mode):
+    return BENCHMARK_DIRECTORY / f"{join}_{key_type}_n2000000_p1000000_d{ndv}_cyclic_{mode}.benchmark"
+
+
+def generate_benchmarks():
+    BENCHMARK_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    for join in JOINS:
+        for key_type in KEY_TYPES:
+            for ndv in NDVS:
+                build = f"i % {ndv}"
+                probe = f"((i // 2 * 15485863) % {ndv}) + (i % 2) * {ndv}"
+                if key_type == "varchar":
+                    build = f"lpad(CAST(({build}) AS VARCHAR), 24, '0')"
+                    probe = f"lpad(CAST(({probe}) AS VARCHAR), 24, '0')"
+                for mode in ("logical", "physical"):
+                    path = benchmark_path(join, key_type, ndv, mode)
+                    text = (
+                        f"# name: {path.as_posix()}\n"
+                        f"# description: {join}, {key_type}, NDV {ndv}, {mode}\n"
+                        "# group: [join-build-deduplication-ndv-sweep]\n\n"
+                        f"template {TEMPLATE}\n"
+                        f"MODE={mode}\n"
+                        f"BUILD_EXPRESSION={build}\n"
+                        f"PROBE_EXPRESSION={probe}\n"
+                        f"QUERY={QUERIES[join]}\n"
+                    )
+                    path.write_text(text)
+    print(f"Generated {len(JOINS) * len(KEY_TYPES) * len(NDVS) * 2} native .benchmark files")
+
+
+def operators(value):
+    result = set()
+    if isinstance(value, dict):
+        name = value.get("operator_name", value.get("name"))
+        if isinstance(name, str):
+            result.add(name.strip())
+        for child in value.values():
+            result.update(operators(child))
+    elif isinstance(value, list):
+        for child in value:
+            result.update(operators(child))
+    return result
+
+
+def read_operators(path):
+    text = path.read_text()
+    decoder = json.JSONDecoder()
+    result = set()
+    while text.strip():
+        record, end = decoder.raw_decode(text.lstrip())
+        result.update(operators(record))
+        text = text.lstrip()[end:]
+    return result
+
+
+def run_batch(args, root, target, benchmark, method, profile=False):
+    target.mkdir(parents=True)
+    timings_path = target / "timings.txt"
+    environment = os.environ.copy()
+    environment["DUCKDB_JOIN_DEDUP_BACKEND"] = BACKENDS[method]
+    environment["DUCKDB_JOIN_DEDUP_PROFILE"] = "0"
+    extension_directory = find_extension_directory(str(args.runner))
+    if extension_directory:
+        environment["DUCKDB_BENCHMARK_EXTENSION_DIRECTORY"] = extension_directory
+    runs = 1 if profile else args.runs
+    command = [
+        str(args.runner),
+        benchmark.as_posix(),
+        f"--threads={args.threads}",
+        "--memory_limit=6.5GiB",
+        "--root-dir",
+        str(root),
+        "--timed-runs",
+        str(runs),
+        f"--out={timings_path}",
+    ]
+    if profile:
+        command.extend(["--profile", f"--log={target / 'profiles.json'}"])
+    try:
+        process = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired as error:
+        for name, value in (("stdout", error.stdout), ("stderr", error.stderr)):
+            text = value.decode(errors="replace") if isinstance(value, bytes) else value or ""
+            (target / f"{name}.txt").write_text(text)
+        raise
+    (target / "stdout.txt").write_text(process.stdout)
+    (target / "stderr.txt").write_text(process.stderr)
+    if process.returncode or not timings_path.exists():
+        raise RuntimeError(f"Benchmark failed: {target}\n{process.stderr[-4000:]}")
+    try:
+        timings = [float(line) for line in timings_path.read_text().splitlines() if line.strip()]
+    except ValueError as error:
+        raise RuntimeError(f"Benchmark reported an error: {target}\n{process.stderr[-4000:]}") from error
+    if len(timings) != runs or any(not math.isfinite(value) or value <= 0 for value in timings):
+        raise RuntimeError(f"Expected {runs} positive timings for {target}, got {timings}")
+    if "JOIN_DEDUP_PROFILE\t" in process.stderr:
+        raise RuntimeError(f"Unexpected phase instrumentation in timing run: {target}")
+    return timings
+
+
+def check_plan(args, root, output, join, key_type, ndv, method):
+    benchmark = benchmark_path(join, key_type, ndv, MODES[method])
+    target = output / "plans" / f"{join}_{key_type}_d{ndv}" / method
+    run_batch(args, root, target, benchmark, method, profile=True)
+    names = read_operators(target / "profiles.json")
+    expected = {"KEY_SET_JOIN"} if method == "four" else {"HASH_JOIN"}
+    if method == "one":
+        expected.add("HASH_GROUP_BY")
+    if not expected.issubset(names) or (method != "four" and "KEY_SET_JOIN" in names):
+        raise RuntimeError(f"Unexpected plan for {method}/{key_type}: expected {expected}, got {names}")
+    if method != "one" and "HASH_GROUP_BY" in names:
+        raise RuntimeError(f"Unexpected DISTINCT for {method}/{key_type}: {names}")
+    return sorted(names)
+
+
+def save_results(output, metadata, results):
+    (output / "summary.json").write_text(json.dumps({"metadata": metadata, "results": results}, indent=2))
+    with (output / "summary.csv").open("w", newline="") as target:
+        writer = csv.writer(target)
+        writer.writerow(("join", "key_type", "ndv", "threads", "one_ms", "three_ms", "four_ms", "three_path"))
+        for result in results:
+            writer.writerow(
+                [result[key] for key in ("join", "key_type", "ndv", "threads")]
+                + [result["methods"][method]["median_ms"] for method in METHODS]
+                + [result["methods"]["three"]["path"]]
+            )
+    lines = [
+        metadata["notes"],
+        "",
+        "| JOIN | Key | NDV | Threads | 1 ms | 3 ms | 4 ms | 3 path |",
+        "|---|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for result in results:
+        timings = " | ".join(f"{result['methods'][method]['median_ms']:.3f}" for method in METHODS)
+        lines.append(
+            f"| {result['join']} | {result['key_type']} | {result['ndv']} | {result['threads']} | "
+            f"{timings} | {result['methods']['three']['path']} |"
+        )
+    markdown = "\n".join(lines) + "\n"
+    (output / "summary.md").write_text(markdown)
+    return markdown
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--generate", action="store_true", help="Regenerate the checked-in .benchmark files only")
+    parser.add_argument("--runner", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--join", choices=JOINS)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--runs", type=int, default=5)
+    args = parser.parse_args()
+    if args.generate:
+        generate_benchmarks()
+        return
+    if not args.runner or not args.output:
+        parser.error("--runner and --output are required unless --generate is used")
+    if args.threads <= 0 or args.runs <= 0:
+        parser.error("--threads and --runs must be positive")
+    args.runner = args.runner.resolve()
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    metadata = {
+        "commit": os.environ.get("GITHUB_SHA"),
+        "build_rows": BUILD_ROWS,
+        "probe_rows": PROBE_ROWS,
+        "threads": args.threads,
+        "memory_limit": "6.5GiB",
+        "ndvs": NDVS,
+        "varchar_length": 24,
+        "notes": (
+            f"Same binary and runner for approaches 1/3/4; two batches of {args.runs} hot runs per method "
+            "with reversed method order in the second batch and rotating first method across cases. "
+            "Each batch has its own untimed data loading and one warmup. Medians use unprofiled samples only. "
+            "Approach 1 inserts logical DISTINCT; approach 3 uses the integer prefilter, falling back to ordinary "
+            "Hash Join for VARCHAR; approach 4 directly probes a retained grouped key set. "
+            "VARCHAR keys are zero-padded 24-byte decimal strings. Build-side swapping is disabled. "
+            "Plan profiles are collected separately at NDV 10 and 2000000; their times are excluded. "
+            "These are experiments on the old PoC base, not a comparison with current upstream DuckDB."
+        ),
+    }
+    print(metadata["notes"], flush=True)
+    results = []
+    save_results(output, metadata, results)
+    with tempfile.TemporaryDirectory(prefix="join-dedup-sweep-") as temporary:
+        root = Path(temporary) / "root"
+        create_isolated_benchmark_root(Path.cwd(), root)
+        joins = (args.join,) if args.join else JOINS
+        for join in joins:
+            for ndv_index, ndv in enumerate(NDVS):
+                for key_index, key_type in enumerate(KEY_TYPES):
+                    name = f"{join}_{key_type}_d{ndv}"
+                    print(f"Measuring {name}", flush=True)
+                    measurements = {method: {"samples_seconds": []} for method in METHODS}
+                    offset = (ndv_index + key_index) % len(METHODS)
+                    order = METHODS[offset:] + METHODS[:offset]
+                    for batch in range(2):
+                        for method in order if batch == 0 else reversed(order):
+                            benchmark = benchmark_path(join, key_type, ndv, MODES[method])
+                            timings = run_batch(args, root, output / name / method / f"batch{batch}", benchmark, method)
+                            measurements[method]["samples_seconds"].extend(timings)
+                    for method in METHODS:
+                        entry = measurements[method]
+                        entry["median_ms"] = statistics.median(entry["samples_seconds"]) * 1000
+                        entry["path"] = {
+                            "one": "logical DISTINCT + Hash Join",
+                            "three": (
+                                "integer prefilter + Hash Join" if key_type == "bigint" else "Hash Join (fallback)"
+                            ),
+                            "four": "grouped key set lookup",
+                        }[method]
+                        if ndv in (NDVS[0], NDVS[-1]):
+                            entry["plan_operators"] = check_plan(args, root, output, join, key_type, ndv, method)
+                    result = {
+                        "join": join,
+                        "key_type": key_type,
+                        "ndv": ndv,
+                        "threads": args.threads,
+                        "methods": measurements,
+                    }
+                    results.append(result)
+                    save_results(output, metadata, results)
+                    print("JOIN_DEDUP_SWEEP\t" + json.dumps(result), flush=True)
+    markdown = save_results(output, metadata, results)
+    print(markdown, flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            summary.write(markdown)
+
+
+if __name__ == "__main__":
+    main()

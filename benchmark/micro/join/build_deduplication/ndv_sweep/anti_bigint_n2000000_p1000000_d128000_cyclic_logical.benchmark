@@ -1,0 +1,9 @@
+# name: benchmark/micro/join/build_deduplication/ndv_sweep/anti_bigint_n2000000_p1000000_d128000_cyclic_logical.benchmark
+# description: anti, bigint, NDV 128000, logical
+# group: [join-build-deduplication-ndv-sweep]
+
+template benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in
+MODE=logical
+BUILD_EXPRESSION=i % 128000
+PROBE_EXPRESSION=((i // 2 * 15485863) % 128000) + (i % 2) * 128000
+QUERY=SELECT count(*) FROM probe p ANTI JOIN build b USING (k)

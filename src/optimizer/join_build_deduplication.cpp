@@ -45,6 +45,10 @@ bool JoinBuildDeduplication::SupportsKey(const LogicalType &type) {
 	}
 }
 
+bool JoinBuildDeduplication::SupportsGroupedKey(const LogicalType &type) {
+	return SupportsKey(type) || (type.id() == LogicalTypeId::VARCHAR && StringType::GetCollation(type).empty());
+}
+
 static void InsertBuildDistinct(unique_ptr<LogicalOperator> &op) {
 	for (auto &child : op->children) {
 		InsertBuildDistinct(child);
@@ -64,7 +68,7 @@ static void InsertBuildDistinct(unique_ptr<LogicalOperator> &op) {
 	     condition.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
 	    condition.GetLHS().IsVolatile() ||
 	    condition.GetRHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-	    !JoinBuildDeduplication::SupportsKey(condition.GetRHS().GetReturnType())) {
+	    !JoinBuildDeduplication::SupportsGroupedKey(condition.GetRHS().GetReturnType())) {
 		return;
 	}
 	auto &input = join.children[1];

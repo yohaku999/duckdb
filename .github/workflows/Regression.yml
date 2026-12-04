@@ -223,6 +223,48 @@ jobs:
           path: build/join-dedup-diagnostics
           if-no-files-found: error
 
+  join-dedup-ndv-sweep:
+    name: Join deduplication NDV sweep (${{ matrix.join }})
+    timeout-minutes: 45
+    runs-on: ${{ fromJSON(inputs.runners).linux_small }}
+    container:
+      image: ${{ fromJson(inputs.images).manylinux_amd64_main }}
+    strategy:
+      fail-fast: false
+      matrix:
+        join: [semi, anti, mark]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.GIT_REF }}
+
+      - name: Download current release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-release-build.tar.gz
+          path: build/current
+
+      - name: Extract current release artifact
+        run: |
+          rm -rf build/current/release
+          tar -xzf build/current/linux-release-build.tar.gz -C build/current
+
+      - name: Compare approaches 1, 3 and 4
+        run: |
+          python scripts/regression/sweep_join_deduplication.py \
+            --runner build/current/release/benchmark/benchmark_runner \
+            --output build/join-dedup-ndv-sweep-${{ matrix.join }} \
+            --join ${{ matrix.join }} \
+            --threads 2
+
+      - name: Upload NDV sweep results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: join-dedup-ndv-sweep-${{ matrix.join }}
+          path: build/join-dedup-ndv-sweep-${{ matrix.join }}
+          if-no-files-found: error
+
   regression-bench-tpc:
     name: Bench ${{ matrix.name }}
     if: ${{ github.repository_owner == 'duckdb' }}

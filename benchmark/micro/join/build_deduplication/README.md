@@ -36,9 +36,9 @@ parallel Probe. There is no subsequent generic `JoinHashTable` build or scan of
 its saved Build rows. Build NULL presence is retained separately for MARK, and
 probe NULLs never match under ordinary equality.
 
-This first direct-lookup PoC handles single integer-key `=` SEMI, ANTI and
-uncorrelated MARK joins. Other joins keep the existing path. It is in-memory:
-there is no spill implementation, capacity cutoff or NDV activation heuristic.
+This direct-lookup PoC handles single integer-key or ordinary uncollated VARCHAR
+`=` SEMI, ANTI and uncorrelated MARK joins. Other joins keep the existing path.
+It is in-memory: there is no spill implementation, capacity cutoff or NDV activation heuristic.
 `debug_force_external` and recursive/delim joins use the existing path. Local
 Build and Probe are parallel, but merging local distinct sets is serialized.
 Existing min/max runtime-filter pushdown is retained; JoinHashTable-specific
@@ -91,3 +91,48 @@ comparison table. The existing regression criteria remain enabled, so an
 experiment may report regressions or fail its aggregate gate while still
 providing useful measurements. Inspect individual queries rather than relying
 only on the aggregate result.
+
+## Integer and VARCHAR NDV sweep: approaches 1, 3 and 4
+
+The **Join deduplication NDV sweep (semi/anti/mark)** jobs reuse the current
+release artifact and native `.benchmark` files in `ndv_sweep/`. They measure all
+three methods within the same binary on the same runner for each join type:
+
+- 1: logical DISTINCT followed by the existing Hash Join.
+- 3: the integer-only prefilter followed by the existing Hash Join. VARCHAR
+  intentionally falls back to ordinary Hash Join; it is labeled as a fallback
+  in every result, not as a string implementation of the prefilter.
+- 4: retain and directly probe a zero-aggregate grouped key set.
+
+The sweep uses NDV 10 (a low-NDV anchor), 24,000, 48,000, 96,000, 128,000,
+192,000, 256,000, 512,000, 1,000,000, 1,500,000 and 2,000,000. Build has 2,000,000
+rows, Probe has 1,000,000 rows, with two threads, a 6.5 GiB memory limit, cyclic
+Build order and 50% matching Probe keys. The key types are BIGINT and zero-padded
+24-byte decimal VARCHAR strings. The VARCHAR encoding is injective and exceeds
+DuckDB's inline string capacity. Build-side swapping is disabled, as in the
+previous controlled measurements. Other filters remain enabled.
+
+Only the eligibility checks for 1 and 4 are extended to ordinary VARCHAR. The
+integer prefilter and its capacity limit are unchanged. Aggregate-table string
+storage and comparison are reused by 4, including during local-set merging.
+
+`scripts/regression/sweep_join_deduplication.py` orchestrates the native runner.
+Each method receives two batches of five hot runs, each with untimed loading
+and one warmup. The first method rotates across cases; the second batch reverses
+the order. The reported median uses the ten unprofiled samples. Separate native
+profiles at NDV 10 and 2,000,000 save and check that 1 uses HASH_GROUP_BY plus
+HASH_JOIN, 3 uses HASH_JOIN, and 4 uses KEY_SET_JOIN. These profile timings are
+excluded from the medians. Phase counters are disabled throughout the sweep.
+
+Each job publishes a Markdown summary and a `join-dedup-ndv-sweep-<join>` artifact
+with `summary.json`, `summary.csv`, `summary.md`, individual samples, raw logs and
+the endpoint plan profiles. No performance gate is applied to this comparison.
+The previous Micro and diagnostic jobs remain available. All three methods are
+still experiments on the old PoC base, not current upstream DuckDB.
+
+The native benchmark files are checked in; CI does not generate SQL at runtime.
+To regenerate them after changing the sweep definition, run:
+
+```sh
+python scripts/regression/sweep_join_deduplication.py --generate
+```
