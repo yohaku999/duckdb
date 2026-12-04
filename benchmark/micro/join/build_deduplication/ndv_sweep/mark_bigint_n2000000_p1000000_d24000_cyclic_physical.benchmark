@@ -1,6 +1,6 @@
 # name: benchmark/micro/join/build_deduplication/ndv_sweep/mark_bigint_n2000000_p1000000_d24000_cyclic_physical.benchmark
 # description: mark, bigint, NDV 24000, physical
-# group: [join-build-deduplication-ndv-sweep]
+# group: [ndv_sweep]
 
 template benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in
 MODE=physical

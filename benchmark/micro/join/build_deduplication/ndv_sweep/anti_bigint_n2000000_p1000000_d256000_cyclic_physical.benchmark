@@ -1,6 +1,6 @@
 # name: benchmark/micro/join/build_deduplication/ndv_sweep/anti_bigint_n2000000_p1000000_d256000_cyclic_physical.benchmark
 # description: anti, bigint, NDV 256000, physical
-# group: [join-build-deduplication-ndv-sweep]
+# group: [ndv_sweep]
 
 template benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in
 MODE=physical

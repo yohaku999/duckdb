@@ -49,7 +49,7 @@ def generate_benchmarks():
                     text = (
                         f"# name: {path.as_posix()}\n"
                         f"# description: {join}, {key_type}, NDV {ndv}, {mode}\n"
-                        "# group: [join-build-deduplication-ndv-sweep]\n\n"
+                        "# group: [ndv_sweep]\n\n"
                         f"template {TEMPLATE}\n"
                         f"MODE={mode}\n"
                         f"BUILD_EXPRESSION={build}\n"
