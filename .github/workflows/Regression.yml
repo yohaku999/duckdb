@@ -249,13 +249,21 @@ jobs:
           rm -rf build/current/release
           tar -xzf build/current/linux-release-build.tar.gz -C build/current
 
-      - name: Compare approaches 1, 3 and 4
+      - name: Compare existing Hash Join and approaches 1, 3 and 4
         run: |
           python scripts/regression/sweep_join_deduplication.py \
             --runner build/current/release/benchmark/benchmark_runner \
             --output build/join-dedup-ndv-sweep-${{ matrix.join }} \
             --join ${{ matrix.join }} \
             --threads 2
+
+      - name: Plot NDV sweep results
+        run: |
+          python -m venv build/join-dedup-plot-venv
+          build/join-dedup-plot-venv/bin/python -m pip install --disable-pip-version-check matplotlib
+          build/join-dedup-plot-venv/bin/python scripts/regression/plot_join_deduplication_sweep.py \
+            --inputs build/join-dedup-ndv-sweep-${{ matrix.join }}/summary.json \
+            --output build/join-dedup-ndv-sweep-${{ matrix.join }}
 
       - name: Upload NDV sweep results
         if: ${{ !cancelled() }}

@@ -1,0 +1,9 @@
+# name: benchmark/micro/join/build_deduplication/ndv_sweep/mark_bigint_n2000000_p1000000_d24000_cyclic_off.benchmark
+# description: mark, bigint, NDV 24000, off
+# group: [ndv_sweep]
+
+template benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in
+MODE=off
+BUILD_EXPRESSION=i % 24000
+PROBE_EXPRESSION=((i // 2 * 15485863) % 24000) + (i % 2) * 24000
+QUERY=SELECT sum(CASE WHEN k IN (SELECT k FROM build) THEN 1 ELSE 0 END) FROM probe

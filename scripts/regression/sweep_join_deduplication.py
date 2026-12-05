@@ -1,4 +1,4 @@
-"""Compare approaches 1, 3 and 4 using checked-in native .benchmark files."""
+"""Compare existing Hash Join and approaches 1, 3 and 4 using native .benchmark files."""
 
 import argparse
 import csv
@@ -18,9 +18,9 @@ PROBE_ROWS = 1_000_000
 NDVS = (10, 24_000, 48_000, 96_000, 128_000, 192_000, 256_000, 512_000, 1_000_000, 1_500_000, 2_000_000)
 KEY_TYPES = ("bigint", "varchar")
 JOINS = ("semi", "anti", "mark")
-METHODS = ("one", "three", "four")
-MODES = {"one": "logical", "three": "physical", "four": "physical"}
-BACKENDS = {"one": "keyset", "three": "prefilter", "four": "keyset"}
+METHODS = ("baseline", "one", "three", "four")
+MODES = {"baseline": "off", "one": "logical", "three": "physical", "four": "physical"}
+BACKENDS = {"baseline": "keyset", "one": "keyset", "three": "prefilter", "four": "keyset"}
 BENCHMARK_DIRECTORY = Path("benchmark/micro/join/build_deduplication/ndv_sweep")
 TEMPLATE = "benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in"
 QUERIES = {
@@ -34,8 +34,13 @@ def benchmark_path(join, key_type, ndv, mode):
     return BENCHMARK_DIRECTORY / f"{join}_{key_type}_n2000000_p1000000_d{ndv}_cyclic_{mode}.benchmark"
 
 
+def methods_for_key_type(key_type):
+    return METHODS if key_type == "bigint" else METHODS[1:]
+
+
 def generate_benchmarks():
     BENCHMARK_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    generated = 0
     for join in JOINS:
         for key_type in KEY_TYPES:
             for ndv in NDVS:
@@ -44,7 +49,8 @@ def generate_benchmarks():
                 if key_type == "varchar":
                     build = f"lpad(CAST(({build}) AS VARCHAR), 24, '0')"
                     probe = f"lpad(CAST(({probe}) AS VARCHAR), 24, '0')"
-                for mode in ("logical", "physical"):
+                modes = dict.fromkeys(MODES[method] for method in methods_for_key_type(key_type))
+                for mode in modes:
                     path = benchmark_path(join, key_type, ndv, mode)
                     text = (
                         f"# name: {path.as_posix()}\n"
@@ -57,7 +63,8 @@ def generate_benchmarks():
                         f"QUERY={QUERIES[join]}\n"
                     )
                     path.write_text(text)
-    print(f"Generated {len(JOINS) * len(KEY_TYPES) * len(NDVS) * 2} native .benchmark files")
+                    generated += 1
+    print(f"Generated {generated} native .benchmark files")
 
 
 def operators(value):
@@ -149,21 +156,26 @@ def save_results(output, metadata, results):
     (output / "summary.json").write_text(json.dumps({"metadata": metadata, "results": results}, indent=2))
     with (output / "summary.csv").open("w", newline="") as target:
         writer = csv.writer(target)
-        writer.writerow(("join", "key_type", "ndv", "threads", "one_ms", "three_ms", "four_ms", "three_path"))
+        writer.writerow(
+            ("join", "key_type", "ndv", "threads", "baseline_ms", "one_ms", "three_ms", "four_ms", "three_path")
+        )
         for result in results:
             writer.writerow(
                 [result[key] for key in ("join", "key_type", "ndv", "threads")]
-                + [result["methods"][method]["median_ms"] for method in METHODS]
+                + [result["methods"].get(method, {}).get("median_ms", "") for method in METHODS]
                 + [result["methods"]["three"]["path"]]
             )
     lines = [
         metadata["notes"],
         "",
-        "| JOIN | Key | NDV | Threads | 1 ms | 3 ms | 4 ms | 3 path |",
-        "|---|---|---:|---:|---:|---:|---:|---|",
+        "| JOIN | Key | NDV | Threads | Existing ms | 1 ms | 3 ms | 4 ms | 3 path |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     for result in results:
-        timings = " | ".join(f"{result['methods'][method]['median_ms']:.3f}" for method in METHODS)
+        timings = " | ".join(
+            f"{result['methods'][method]['median_ms']:.3f}" if method in result["methods"] else "—"
+            for method in METHODS
+        )
         lines.append(
             f"| {result['join']} | {result['key_type']} | {result['ndv']} | {result['threads']} | "
             f"{timings} | {result['methods']['three']['path']} |"
@@ -200,12 +212,17 @@ def main():
         "memory_limit": "6.5GiB",
         "ndvs": NDVS,
         "varchar_length": 24,
+        "methods_by_key_type": {key_type: methods_for_key_type(key_type) for key_type in KEY_TYPES},
         "notes": (
-            f"Same binary and runner for approaches 1/3/4; two batches of {args.runs} hot runs per method "
+            f"Same binary and runner for existing Hash Join and approaches 1/3/4; two batches of {args.runs} "
+            "hot runs per method "
             "with reversed method order in the second batch and rotating first method across cases. "
             "Each batch has its own untimed data loading and one warmup. Medians use unprofiled samples only. "
             "Approach 1 inserts logical DISTINCT; approach 3 uses the integer prefilter, falling back to ordinary "
             "Hash Join for VARCHAR; approach 4 directly probes a retained grouped key set. "
+            "BIGINT also measures an explicit baseline with join_build_deduplication='off', disabling all "
+            "three experimental approaches. VARCHAR already measures ordinary Hash Join through approach 3 "
+            "and has no separate baseline sample. "
             "VARCHAR keys are zero-padded 24-byte decimal strings. Build-side swapping is disabled. "
             "Plan profiles are collected separately at NDV 10 and 2000000; their times are excluded. "
             "These are experiments on the old PoC base, not a comparison with current upstream DuckDB."
@@ -223,18 +240,20 @@ def main():
                 for key_index, key_type in enumerate(KEY_TYPES):
                     name = f"{join}_{key_type}_d{ndv}"
                     print(f"Measuring {name}", flush=True)
-                    measurements = {method: {"samples_seconds": []} for method in METHODS}
-                    offset = (ndv_index + key_index) % len(METHODS)
-                    order = METHODS[offset:] + METHODS[:offset]
+                    methods = methods_for_key_type(key_type)
+                    measurements = {method: {"samples_seconds": []} for method in methods}
+                    offset = (ndv_index + key_index) % len(methods)
+                    order = methods[offset:] + methods[:offset]
                     for batch in range(2):
                         for method in order if batch == 0 else reversed(order):
                             benchmark = benchmark_path(join, key_type, ndv, MODES[method])
                             timings = run_batch(args, root, output / name / method / f"batch{batch}", benchmark, method)
                             measurements[method]["samples_seconds"].extend(timings)
-                    for method in METHODS:
+                    for method in methods:
                         entry = measurements[method]
                         entry["median_ms"] = statistics.median(entry["samples_seconds"]) * 1000
                         entry["path"] = {
+                            "baseline": "Hash Join (optimization off)",
                             "one": "logical DISTINCT + Hash Join",
                             "three": (
                                 "integer prefilter + Hash Join" if key_type == "bigint" else "Hash Join (fallback)"

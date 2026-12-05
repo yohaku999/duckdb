@@ -92,17 +92,22 @@ experiment may report regressions or fail its aggregate gate while still
 providing useful measurements. Inspect individual queries rather than relying
 only on the aggregate result.
 
-## Integer and VARCHAR NDV sweep: approaches 1, 3 and 4
+## Integer and VARCHAR NDV sweep: existing Hash Join and approaches 1, 3 and 4
 
 The **Join deduplication NDV sweep (semi/anti/mark)** jobs reuse the current
-release artifact and native `.benchmark` files in `ndv_sweep/`. They measure all
-three methods within the same binary on the same runner for each join type:
+release artifact and native `.benchmark` files in `ndv_sweep/`. They measure the
+following methods within the same binary on the same runner for each join type:
 
+- Existing Hash Join: integer-only baseline with `join_build_deduplication='off'`.
+  Logical DISTINCT, the integer prefilter and direct grouped-set lookup are disabled.
 - 1: logical DISTINCT followed by the existing Hash Join.
 - 3: the integer-only prefilter followed by the existing Hash Join. VARCHAR
   intentionally falls back to ordinary Hash Join; it is labeled as a fallback
   in every result, not as a string implementation of the prefilter.
 - 4: retain and directly probe a zero-aggregate grouped key set.
+
+Integers have four measured curves. VARCHAR keeps three: approach 3 already
+measures ordinary Hash Join, so no duplicate baseline run is added for strings.
 
 The sweep uses NDV 10 (a low-NDV anchor), 24,000, 48,000, 96,000, 128,000,
 192,000, 256,000, 512,000, 1,000,000, 1,500,000 and 2,000,000. Build has 2,000,000
@@ -121,12 +126,18 @@ Each method receives two batches of five hot runs, each with untimed loading
 and one warmup. The first method rotates across cases; the second batch reverses
 the order. The reported median uses the ten unprofiled samples. Separate native
 profiles at NDV 10 and 2,000,000 save and check that 1 uses HASH_GROUP_BY plus
-HASH_JOIN, 3 uses HASH_JOIN, and 4 uses KEY_SET_JOIN. These profile timings are
+HASH_JOIN, existing/3 use HASH_JOIN, and 4 uses KEY_SET_JOIN. These profile timings are
 excluded from the medians. Phase counters are disabled throughout the sweep.
 
 Each job publishes a Markdown summary and a `join-dedup-ndv-sweep-<join>` artifact
-with `summary.json`, `summary.csv`, `summary.md`, individual samples, raw logs and
-the endpoint plan profiles. No performance gate is applied to this comparison.
+with `summary.json`, `summary.csv`, `summary.md`, individual samples, raw logs,
+endpoint plan profiles and PNG/SVG graphs. The graphs contain the integer
+baseline and approaches 1/3/4, plus the existing VARCHAR curves. They cover
+24k to 2 million NDV; separate `_full` graphs include the NDV-10 anchor.
+`baseline_ms` is empty for VARCHAR in the CSV. Plotting runs after measurement,
+using `scripts/regression/plot_join_deduplication_sweep.py`, so plotting and its
+dependency installation are outside the timed benchmark processes.
+No performance gate is applied to this comparison.
 The previous Micro and diagnostic jobs remain available. All three methods are
 still experiments on the old PoC base, not current upstream DuckDB.
 
