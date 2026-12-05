@@ -34,10 +34,6 @@ def benchmark_path(join, key_type, ndv, mode):
     return BENCHMARK_DIRECTORY / f"{join}_{key_type}_n2000000_p1000000_d{ndv}_cyclic_{mode}.benchmark"
 
 
-def methods_for_key_type(key_type):
-    return METHODS if key_type == "bigint" else METHODS[1:]
-
-
 def generate_benchmarks():
     BENCHMARK_DIRECTORY.mkdir(parents=True, exist_ok=True)
     generated = 0
@@ -49,7 +45,7 @@ def generate_benchmarks():
                 if key_type == "varchar":
                     build = f"lpad(CAST(({build}) AS VARCHAR), 24, '0')"
                     probe = f"lpad(CAST(({probe}) AS VARCHAR), 24, '0')"
-                modes = dict.fromkeys(MODES[method] for method in methods_for_key_type(key_type))
+                modes = dict.fromkeys(MODES[method] for method in METHODS)
                 for mode in modes:
                     path = benchmark_path(join, key_type, ndv, mode)
                     text = (
@@ -97,7 +93,8 @@ def run_batch(args, root, target, benchmark, method, profile=False):
     timings_path = target / "timings.txt"
     environment = os.environ.copy()
     environment["DUCKDB_JOIN_DEDUP_BACKEND"] = BACKENDS[method]
-    environment["DUCKDB_JOIN_DEDUP_PROFILE"] = "0"
+    instrument_prefilter = profile and method == "three"
+    environment["DUCKDB_JOIN_DEDUP_PROFILE"] = "1" if instrument_prefilter else "0"
     extension_directory = find_extension_directory(str(args.runner))
     if extension_directory:
         environment["DUCKDB_BENCHMARK_EXTENSION_DIRECTORY"] = extension_directory
@@ -132,7 +129,7 @@ def run_batch(args, root, target, benchmark, method, profile=False):
         raise RuntimeError(f"Benchmark reported an error: {target}\n{process.stderr[-4000:]}") from error
     if len(timings) != runs or any(not math.isfinite(value) or value <= 0 for value in timings):
         raise RuntimeError(f"Expected {runs} positive timings for {target}, got {timings}")
-    if "JOIN_DEDUP_PROFILE\t" in process.stderr:
+    if not instrument_prefilter and "JOIN_DEDUP_PROFILE\t" in process.stderr:
         raise RuntimeError(f"Unexpected phase instrumentation in timing run: {target}")
     return timings
 
@@ -149,7 +146,27 @@ def check_plan(args, root, output, join, key_type, ndv, method):
         raise RuntimeError(f"Unexpected plan for {method}/{key_type}: expected {expected}, got {names}")
     if method != "one" and "HASH_GROUP_BY" in names:
         raise RuntimeError(f"Unexpected DISTINCT for {method}/{key_type}: {names}")
-    return sorted(names)
+    validation = None
+    if method == "three":
+        stages = {}
+        prefix = "JOIN_DEDUP_PROFILE\t"
+        for line in (target / "stderr.txt").read_text().splitlines():
+            if prefix not in line:
+                continue
+            record = json.loads(line.split(prefix, 1)[1])
+            if record["backend"] != "prefilter" or record["owner"] != "table":
+                continue
+            for name, values in record["stages"].items():
+                stages[name] = stages.get(name, 0) + values["rows"]
+        dedup_rows = stages.get("build_dedup", 0)
+        saved_rows = stages.get("build_append", 0)
+        if dedup_rows == 0:
+            raise RuntimeError(f"Prefilter did not run for {join}/{key_type}/NDV {ndv}")
+        if ndv == 10 and not 0 < saved_rows < dedup_rows / 100:
+            raise RuntimeError(f"Prefilter did not reduce saved rows at NDV 10: {stages}")
+        validation = {"dedup_input_rows": dedup_rows, "saved_build_rows": saved_rows}
+        (target / "prefilter_validation.json").write_text(json.dumps(validation, indent=2))
+    return sorted(names), validation
 
 
 def save_results(output, metadata, results):
@@ -212,19 +229,19 @@ def main():
         "memory_limit": "6.5GiB",
         "ndvs": NDVS,
         "varchar_length": 24,
-        "methods_by_key_type": {key_type: methods_for_key_type(key_type) for key_type in KEY_TYPES},
+        "methods_by_key_type": {key_type: METHODS for key_type in KEY_TYPES},
         "notes": (
             f"Same binary and runner for existing Hash Join and approaches 1/3/4; two batches of {args.runs} "
             "hot runs per method "
             "with reversed method order in the second batch and rotating first method across cases. "
             "Each batch has its own untimed data loading and one warmup. Medians use unprofiled samples only. "
-            "Approach 1 inserts logical DISTINCT; approach 3 uses the integer prefilter, falling back to ordinary "
-            "Hash Join for VARCHAR; approach 4 directly probes a retained grouped key set. "
-            "BIGINT also measures an explicit baseline with join_build_deduplication='off', disabling all "
-            "three experimental approaches. VARCHAR already measures ordinary Hash Join through approach 3 "
-            "and has no separate baseline sample. "
+            "Approach 1 inserts logical DISTINCT; approach 3 uses a bounded integer or string prefilter; "
+            "approach 4 directly probes a retained grouped key set. Both BIGINT and VARCHAR measure "
+            "an explicit baseline with join_build_deduplication='off', disabling all three experimental approaches. "
             "VARCHAR keys are zero-padded 24-byte decimal strings. Build-side swapping is disabled. "
             "Plan profiles are collected separately at NDV 10 and 2000000; their times are excluded. "
+            "Those separate approach-3 processes also collect phase counters to verify that the prefilter runs "
+            "for both types and reduces saved Build rows at NDV 10. Timed batches have phase counters disabled. "
             "These are experiments on the old PoC base, not a comparison with current upstream DuckDB."
         ),
     }
@@ -240,7 +257,7 @@ def main():
                 for key_index, key_type in enumerate(KEY_TYPES):
                     name = f"{join}_{key_type}_d{ndv}"
                     print(f"Measuring {name}", flush=True)
-                    methods = methods_for_key_type(key_type)
+                    methods = METHODS
                     measurements = {method: {"samples_seconds": []} for method in methods}
                     offset = (ndv_index + key_index) % len(methods)
                     order = methods[offset:] + methods[:offset]
@@ -256,12 +273,17 @@ def main():
                             "baseline": "Hash Join (optimization off)",
                             "one": "logical DISTINCT + Hash Join",
                             "three": (
-                                "integer prefilter + Hash Join" if key_type == "bigint" else "Hash Join (fallback)"
+                                "integer prefilter + Hash Join"
+                                if key_type == "bigint"
+                                else "string prefilter + Hash Join"
                             ),
                             "four": "grouped key set lookup",
                         }[method]
                         if ndv in (NDVS[0], NDVS[-1]):
-                            entry["plan_operators"] = check_plan(args, root, output, join, key_type, ndv, method)
+                            plan_operators, validation = check_plan(args, root, output, join, key_type, ndv, method)
+                            entry["plan_operators"] = plan_operators
+                            if validation:
+                                entry["prefilter_validation"] = validation
                     result = {
                         "join": join,
                         "key_type": key_type,

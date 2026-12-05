@@ -98,16 +98,14 @@ The **Join deduplication NDV sweep (semi/anti/mark)** jobs reuse the current
 release artifact and native `.benchmark` files in `ndv_sweep/`. They measure the
 following methods within the same binary on the same runner for each join type:
 
-- Existing Hash Join: integer-only baseline with `join_build_deduplication='off'`.
-  Logical DISTINCT, the integer prefilter and direct grouped-set lookup are disabled.
+- Existing Hash Join: baseline with `join_build_deduplication='off'` for both key types.
+  Logical DISTINCT, the prefilter and direct grouped-set lookup are disabled.
 - 1: logical DISTINCT followed by the existing Hash Join.
-- 3: the integer-only prefilter followed by the existing Hash Join. VARCHAR
-  intentionally falls back to ordinary Hash Join; it is labeled as a fallback
-  in every result, not as a string implementation of the prefilter.
+- 3: a bounded, thread-local integer or string prefilter followed by the existing Hash Join.
 - 4: retain and directly probe a zero-aggregate grouped key set.
 
-Integers have four measured curves. VARCHAR keeps three: approach 3 already
-measures ordinary Hash Join, so no duplicate baseline run is added for strings.
+Both integers and VARCHAR have four measured curves. Older runs used approach 3
+as the ordinary VARCHAR Hash Join fallback; current runs execute the string prefilter.
 
 The sweep uses NDV 10 (a low-NDV anchor), 24,000, 48,000, 96,000, 128,000,
 192,000, 256,000, 512,000, 1,000,000, 1,500,000 and 2,000,000. Build has 2,000,000
@@ -117,24 +115,34 @@ Build order and 50% matching Probe keys. The key types are BIGINT and zero-padde
 DuckDB's inline string capacity. Build-side swapping is disabled, as in the
 previous controlled measurements. Other filters remain enabled.
 
-Only the eligibility checks for 1 and 4 are extended to ordinary VARCHAR. The
-integer prefilter and its capacity limit are unchanged. Aggregate-table string
-storage and comparison are reused by 4, including during local-set merging.
+Approach 3 retains the integer path and extends the same open-addressing table
+to ordinary uncollated VARCHAR. String equality compares content, not addresses.
+New non-inline strings are copied into a buffer-accounted StringHeap so cached
+keys outlive the input batch. Table growth reuses the owned string references.
+At the table capacity or string-memory limit the cache releases its storage and
+passes subsequent rows to the existing Hash Join. The maximum table capacity
+and half-full growth threshold are shared with the integer path.
+Approach 4 reuses aggregate-table string storage and comparison, including during
+local-set merging.
 
 `scripts/regression/sweep_join_deduplication.py` orchestrates the native runner.
 Each method receives two batches of five hot runs, each with untimed loading
 and one warmup. The first method rotates across cases; the second batch reverses
 the order. The reported median uses the ten unprofiled samples. Separate native
 profiles at NDV 10 and 2,000,000 save and check that 1 uses HASH_GROUP_BY plus
-HASH_JOIN, existing/3 use HASH_JOIN, and 4 uses KEY_SET_JOIN. These profile timings are
-excluded from the medians. Phase counters are disabled throughout the sweep.
+HASH_JOIN, existing/3 use HASH_JOIN, and 4 uses KEY_SET_JOIN. Those separate
+approach-3 processes enable phase counters and verify that both key types enter
+the prefilter, and that NDV 10 substantially reduces saved Build rows. Counts
+are included as `prefilter_validation` in JSON and retained with the raw logs.
+These profile timings are excluded from the medians; the ten timing samples
+per method have phase counters disabled.
 
 Each job publishes a Markdown summary and a `join-dedup-ndv-sweep-<join>` artifact
 with `summary.json`, `summary.csv`, `summary.md`, individual samples, raw logs,
-endpoint plan profiles and PNG/SVG graphs. The graphs contain the integer
-baseline and approaches 1/3/4, plus the existing VARCHAR curves. They cover
+endpoint plan profiles and PNG/SVG graphs. The graphs contain an explicit
+baseline and approaches 1/3/4 for both types. They cover
 24k to 2 million NDV; separate `_full` graphs include the NDV-10 anchor.
-`baseline_ms` is empty for VARCHAR in the CSV. Plotting runs after measurement,
+`baseline_ms` is populated for both types in the CSV. Plotting runs after measurement,
 using `scripts/regression/plot_join_deduplication_sweep.py`, so plotting and its
 dependency installation are outside the timed benchmark processes.
 No performance gate is applied to this comparison.

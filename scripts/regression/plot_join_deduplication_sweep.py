@@ -1,4 +1,4 @@
-"""Plot native join-deduplication sweep summaries, including the integer baseline."""
+"""Plot native join-deduplication sweeps for integer and string keys."""
 
 import argparse
 import json
@@ -15,7 +15,7 @@ from matplotlib.ticker import FixedLocator, FuncFormatter
 STYLES = {
     "baseline": ("#475569", "x", "Existing Hash Join (PoC OFF)"),
     "one": ("#7c3aed", "D", "1: DISTINCT + Hash Join"),
-    "three": ("#2563eb", "o", "3: Integer prefilter + Hash Join*"),
+    "three": ("#2563eb", "o", "3: Key prefilter + Hash Join"),
     "four": ("#d97706", "s", "4: Grouped key-set lookup"),
 }
 
@@ -72,7 +72,12 @@ def draw(records, metadata, output, minimum_ndv):
                     marker=marker,
                     markersize=4,
                     linewidth=1.8,
-                    linestyle="--" if method == "three" and key_type == "varchar" else "-",
+                    linestyle=(
+                        "--"
+                        if method == "three"
+                        and any("fallback" in record["methods"][method].get("path", "").lower() for record in values)
+                        else "-"
+                    ),
                 )
             ax.set_xscale("log")
             ax.set_xlim(selected[0]["ndv"] * 0.8, selected[-1]["ndv"] * 1.25)
@@ -89,9 +94,15 @@ def draw(records, metadata, output, minimum_ndv):
             ax.set_xlabel("Build NDV (log scale)", fontsize=9)
             if column_index == 0:
                 ax.set_ylabel("Median query time (ms)")
-    fig.text(
-        0.09, 0.105, "* For VARCHAR, approach 3 is ordinary Hash Join: the integer prefilter is disabled.", fontsize=9
+    legacy_fallback = any(
+        "fallback" in record["methods"].get("three", {}).get("path", "").lower() for record in records
     )
+    note = (
+        "Dashed approach 3 is ordinary Hash Join in this older VARCHAR run (no string prefilter)."
+        if legacy_fallback
+        else "Approach 3 uses bounded thread-local key sets for both BIGINT and VARCHAR."
+    )
+    fig.text(0.09, 0.105, note, fontsize=9)
     fig.text(0.09, 0.075, "Same binary and runner within each JOIN job. Lines connect measured NDVs.", fontsize=9)
     fig.text(0.09, 0.045, "Old PoC base; not a comparison with current upstream DuckDB.", fontsize=9)
     suffix = "_full" if minimum_ndv == 10 else ""

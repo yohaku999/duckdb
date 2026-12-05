@@ -21,6 +21,7 @@
 #include "duckdb/execution/join_dedup_profile.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
+#include "duckdb/common/types/string_heap.hpp"
 
 namespace duckdb {
 
@@ -31,19 +32,28 @@ using ProbeSpillLocalState = JoinHashTable::ProbeSpillLocalAppendState;
 
 class JoinBuildDeduplicationCache {
 public:
-	explicit JoinBuildDeduplicationCache(ClientContext &context) : allocator(BufferAllocator::Get(context)) {
+	explicit JoinBuildDeduplicationCache(ClientContext &context, const LogicalType &key_type)
+	    : allocator(BufferAllocator::Get(context)) {
 		auto workers = MaxValue<idx_t>(1, TaskScheduler::GetScheduler(context).NumberOfThreads());
 		auto budget = BufferManager::GetBufferManager(context).GetMaxMemory() / workers / MEMORY_BUDGET_DIVISOR;
-		if (budget < 2 * MIN_CAPACITY * ENTRY_SIZE) {
+		const auto strings = key_type.InternalType() == PhysicalType::VARCHAR;
+		const auto entry_size = strings ? EntrySize<string_t>() : EntrySize<uint64_t>();
+		string_budget = budget / 2;
+		if (budget < 2 * MIN_CAPACITY * entry_size) {
 			enabled = false;
 			return;
 		}
 		maximum_capacity = MIN_CAPACITY;
-		while (maximum_capacity < MAX_CAPACITY && 4 * maximum_capacity * ENTRY_SIZE <= budget) {
+		while (maximum_capacity < MAX_CAPACITY && 4 * maximum_capacity * entry_size <= budget) {
 			maximum_capacity *= 2;
 		}
 		capacity = maximum_capacity < INITIAL_CAPACITY ? maximum_capacity : INITIAL_CAPACITY;
-		entries = AllocateTable(capacity);
+		if (strings) {
+			string_heap = make_uniq<StringHeap>(allocator);
+			entries = AllocateTable<string_t>(capacity);
+		} else {
+			entries = AllocateTable<uint64_t>(capacity);
+		}
 	}
 
 	bool IsEnabled() const {
@@ -68,27 +78,37 @@ public:
 			return FilterTyped<uint32_t>(keys, hashes, input, count, output);
 		case PhysicalType::UINT64:
 			return FilterTyped<uint64_t>(keys, hashes, input, count, output);
+		case PhysicalType::VARCHAR:
+			return FilterTyped<string_t, string_t>(keys, hashes, input, count, output);
 		default:
 			throw InternalException("Unsupported join build deduplication key");
 		}
 	}
 
 private:
+	template <class KEY>
+	static constexpr idx_t EntrySize() {
+		return sizeof(KEY) + sizeof(hash_t) + sizeof(uint8_t);
+	}
+
+	template <class KEY>
 	AllocatedData AllocateTable(idx_t table_capacity) {
-		auto table = allocator.Allocate(table_capacity * ENTRY_SIZE);
-		memset(table.get() + table_capacity * (sizeof(uint64_t) + sizeof(hash_t)), 0, table_capacity);
+		auto table = allocator.Allocate(table_capacity * EntrySize<KEY>());
+		memset(table.get() + table_capacity * (sizeof(KEY) + sizeof(hash_t)), 0, table_capacity);
 		return table;
 	}
 
+	template <class KEY>
 	static bool Occupied(const AllocatedData &table, idx_t table_capacity, idx_t slot) {
-		return table.get()[table_capacity * (sizeof(uint64_t) + sizeof(hash_t)) + slot] != 0;
+		return table.get()[table_capacity * (sizeof(KEY) + sizeof(hash_t)) + slot] != 0;
 	}
 
-	static idx_t FindSlot(const AllocatedData &table, idx_t table_capacity, uint64_t key, hash_t hash) {
+	template <class KEY>
+	static idx_t FindSlot(const AllocatedData &table, idx_t table_capacity, const KEY &key, hash_t hash) {
 		auto mask = table_capacity - 1;
 		auto slot = hash & mask;
-		while (Occupied(table, table_capacity, slot)) {
-			if (Load<uint64_t>(table.get() + slot * sizeof(uint64_t)) == key) {
+		while (Occupied<KEY>(table, table_capacity, slot)) {
+			if (Load<KEY>(table.get() + slot * sizeof(KEY)) == key) {
 				break;
 			}
 			slot = (slot + 1) & mask;
@@ -96,27 +116,54 @@ private:
 		return slot;
 	}
 
-	static void StoreKey(AllocatedData &table, idx_t table_capacity, idx_t slot, uint64_t key, hash_t hash) {
-		Store<uint64_t>(key, table.get() + slot * sizeof(uint64_t));
-		Store<hash_t>(hash, table.get() + table_capacity * sizeof(uint64_t) + slot * sizeof(hash_t));
-		table.get()[table_capacity * (sizeof(uint64_t) + sizeof(hash_t)) + slot] = 1;
+	template <class KEY>
+	static void StoreKey(AllocatedData &table, idx_t table_capacity, idx_t slot, const KEY &key, hash_t hash) {
+		Store<KEY>(key, table.get() + slot * sizeof(KEY));
+		Store<hash_t>(hash, table.get() + table_capacity * sizeof(KEY) + slot * sizeof(hash_t));
+		table.get()[table_capacity * (sizeof(KEY) + sizeof(hash_t)) + slot] = 1;
 	}
 
+	void Disable() {
+		entries.Reset();
+		string_heap.reset();
+		enabled = false;
+	}
+
+	bool CopyKey(uint64_t &) {
+		return true;
+	}
+
+	bool CopyKey(string_t &key) {
+		if (key.IsInlined()) {
+			return true;
+		}
+		if (key.GetSize() > string_budget || string_heap->AllocationSize() > string_budget - key.GetSize()) {
+			Disable();
+			return false;
+		}
+		key = string_heap->AddString(key);
+		if (string_heap->AllocationSize() > string_budget) {
+			Disable();
+			return false;
+		}
+		return true;
+	}
+
+	template <class KEY>
 	bool Grow() {
 		if (capacity == maximum_capacity) {
 			// Retaining duplicates is safe; the normal join Build still handles them.
-			entries.Reset();
-			enabled = false;
+			Disable();
 			return false;
 		}
 		auto new_capacity = capacity * 2;
-		auto new_entries = AllocateTable(new_capacity);
+		auto new_entries = AllocateTable<KEY>(new_capacity);
 		for (idx_t slot = 0; slot < capacity; slot++) {
-			if (!Occupied(entries, capacity, slot)) {
+			if (!Occupied<KEY>(entries, capacity, slot)) {
 				continue;
 			}
-			auto key = Load<uint64_t>(entries.get() + slot * sizeof(uint64_t));
-			auto hash = Load<hash_t>(entries.get() + capacity * sizeof(uint64_t) + slot * sizeof(hash_t));
+			auto key = Load<KEY>(entries.get() + slot * sizeof(KEY));
+			auto hash = Load<hash_t>(entries.get() + capacity * sizeof(KEY) + slot * sizeof(hash_t));
 			auto new_slot = FindSlot(new_entries, new_capacity, key, hash);
 			StoreKey(new_entries, new_capacity, new_slot, key, hash);
 		}
@@ -125,7 +172,7 @@ private:
 		return true;
 	}
 
-	template <class T>
+	template <class T, class KEY = uint64_t>
 	idx_t FilterTyped(Vector &keys, Vector &hashes, const SelectionVector &input, idx_t count,
 	                  SelectionVector &output) {
 		auto values = keys.Values<T>();
@@ -141,20 +188,26 @@ private:
 				}
 				continue;
 			}
-			auto key = static_cast<uint64_t>(value.GetValue());
+			auto key = static_cast<KEY>(value.GetValue());
 			auto hash = hash_values[row].GetValue();
 			auto slot = FindSlot(entries, capacity, key, hash);
-			if (Occupied(entries, capacity, slot)) {
+			if (Occupied<KEY>(entries, capacity, slot)) {
 				continue;
 			}
 			if (entry_count == capacity / 2) {
-				if (!Grow()) {
+				if (!Grow<KEY>()) {
 					for (; i < count; i++) {
 						output.set_index(result_count++, input.get_index(i));
 					}
 					return result_count;
 				}
 				slot = FindSlot(entries, capacity, key, hash);
+			}
+			if (!CopyKey(key)) {
+				for (; i < count; i++) {
+					output.set_index(result_count++, input.get_index(i));
+				}
+				return result_count;
 			}
 			StoreKey(entries, capacity, slot, key, hash);
 			entry_count++;
@@ -167,10 +220,11 @@ private:
 	static constexpr idx_t MIN_CAPACITY = 256;
 	static constexpr idx_t INITIAL_CAPACITY = 16384;
 	static constexpr idx_t MAX_CAPACITY = 262144;
-	static constexpr idx_t ENTRY_SIZE = sizeof(uint64_t) + sizeof(hash_t) + sizeof(uint8_t);
 	static constexpr idx_t MEMORY_BUDGET_DIVISOR = 16;
 	Allocator &allocator;
 	AllocatedData entries;
+	unique_ptr<StringHeap> string_heap;
+	idx_t string_budget = 0;
 	idx_t capacity = 0;
 	idx_t maximum_capacity = 0;
 	idx_t entry_count = 0;
@@ -251,7 +305,7 @@ JoinHashTable::JoinHashTable(ClientContext &context_p, const PhysicalOperator &o
 	use_build_deduplication = !insert_duplicate_keys && condition_types.size() == 1 && build_types.empty() &&
 	                          !conditions[0].GetLHS().IsVolatile() &&
 	                          conditions[0].GetRHS().GetExpressionClass() == ExpressionClass::BOUND_REF &&
-	                          JoinBuildDeduplication::SupportsKey(condition_types[0]) &&
+	                          JoinBuildDeduplication::SupportsGroupedKey(condition_types[0]) &&
 	                          JoinBuildDeduplication::GetMode(context) == JoinBuildDeduplicationMode::PHYSICAL;
 
 	InitializePartitionMasks();
@@ -880,7 +934,7 @@ void JoinHashTable::Build(PartitionedTupleDataAppendState &append_state, DataChu
 	if (use_build_deduplication && mark_join_info.correlated_types.empty() &&
 	    !mark_join_info.uncorrelated_condition_rows) {
 		if (!build_deduplication_cache) {
-			build_deduplication_cache = make_uniq<JoinBuildDeduplicationCache>(context);
+			build_deduplication_cache = make_uniq<JoinBuildDeduplicationCache>(context, keys.data[0].GetType());
 		}
 		if (build_deduplication_cache->IsEnabled()) {
 			JoinDedupTimer timer(diagnostics, JoinDedupProfile::BUILD_DEDUP, added_count);
