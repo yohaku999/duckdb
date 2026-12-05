@@ -20,6 +20,7 @@ public:
 	                   PhysicalOperator &right);
 
 	vector<idx_t> projection_map;
+	bool direct_key_set;
 
 public:
 	unique_ptr<OperatorState> GetOperatorState(ExecutionContext &context) const override;

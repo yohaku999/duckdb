@@ -84,6 +84,10 @@ public:
 		const auto value = std::getenv("DUCKDB_JOIN_DEDUP_BACKEND");
 		return value && string(value) == "prefilter";
 	}
+	static bool UseDirectKeySet() {
+		const auto value = std::getenv("DUCKDB_JOIN_DEDUP_BACKEND");
+		return value && string(value) == "directset";
+	}
 	bool IsEnabled() const {
 		return enabled;
 	}

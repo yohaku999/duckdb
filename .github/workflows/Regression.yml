@@ -249,7 +249,7 @@ jobs:
           rm -rf build/current/release
           tar -xzf build/current/linux-release-build.tar.gz -C build/current
 
-      - name: Compare existing Hash Join and approaches 1, 3 and 4
+      - name: Compare existing Hash Join and approaches 1, 3, 3-prime, 4 and 5
         run: |
           python scripts/regression/sweep_join_deduplication.py \
             --runner build/current/release/benchmark/benchmark_runner \

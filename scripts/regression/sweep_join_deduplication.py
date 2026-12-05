@@ -1,4 +1,4 @@
-"""Compare existing Hash Join and approaches 1, 3 and 4 using native .benchmark files."""
+"""Compare existing Hash Join and approaches 1, 3, 3-prime, 4 and 5 using native .benchmark files."""
 
 import argparse
 import csv
@@ -18,9 +18,24 @@ PROBE_ROWS = 1_000_000
 NDVS = (10, 24_000, 48_000, 96_000, 128_000, 192_000, 256_000, 512_000, 1_000_000, 1_500_000, 2_000_000)
 KEY_TYPES = ("bigint", "varchar")
 JOINS = ("semi", "anti", "mark")
-METHODS = ("baseline", "one", "three", "four")
-MODES = {"baseline": "off", "one": "logical", "three": "physical", "four": "physical"}
-BACKENDS = {"baseline": "keyset", "one": "keyset", "three": "prefilter", "four": "keyset"}
+METHODS = ("baseline", "one", "three", "three_prime", "four", "five")
+MODES = {
+    "baseline": "off",
+    "one": "logical",
+    "three": "physical",
+    "three_prime": "physical",
+    "four": "physical",
+    "five": "physical",
+}
+BACKENDS = {
+    "baseline": "keyset",
+    "one": "keyset",
+    "three": "prefilter",
+    "three_prime": "prefilter",
+    "four": "keyset",
+    "five": "directset",
+}
+PREFILTER_METHODS = ("three", "three_prime")
 BENCHMARK_DIRECTORY = Path("benchmark/micro/join/build_deduplication/ndv_sweep")
 TEMPLATE = "benchmark/micro/join/build_deduplication/ndv_sweep.benchmark.in"
 QUERIES = {
@@ -93,8 +108,9 @@ def run_batch(args, root, target, benchmark, method, profile=False):
     timings_path = target / "timings.txt"
     environment = os.environ.copy()
     environment["DUCKDB_JOIN_DEDUP_BACKEND"] = BACKENDS[method]
-    instrument_prefilter = profile and method == "three"
-    environment["DUCKDB_JOIN_DEDUP_PROFILE"] = "1" if instrument_prefilter else "0"
+    environment["DUCKDB_JOIN_DEDUP_PREFILTER_UNBOUNDED"] = "1" if method == "three_prime" else "0"
+    instrument_phases = profile and method in PREFILTER_METHODS + ("five",)
+    environment["DUCKDB_JOIN_DEDUP_PROFILE"] = "1" if instrument_phases else "0"
     extension_directory = find_extension_directory(str(args.runner))
     if extension_directory:
         environment["DUCKDB_BENCHMARK_EXTENSION_DIRECTORY"] = extension_directory
@@ -129,7 +145,7 @@ def run_batch(args, root, target, benchmark, method, profile=False):
         raise RuntimeError(f"Benchmark reported an error: {target}\n{process.stderr[-4000:]}") from error
     if len(timings) != runs or any(not math.isfinite(value) or value <= 0 for value in timings):
         raise RuntimeError(f"Expected {runs} positive timings for {target}, got {timings}")
-    if not instrument_prefilter and "JOIN_DEDUP_PROFILE\t" in process.stderr:
+    if not instrument_phases and "JOIN_DEDUP_PROFILE\t" in process.stderr:
         raise RuntimeError(f"Unexpected phase instrumentation in timing run: {target}")
     return timings
 
@@ -139,15 +155,35 @@ def check_plan(args, root, output, join, key_type, ndv, method):
     target = output / "plans" / f"{join}_{key_type}_d{ndv}" / method
     run_batch(args, root, target, benchmark, method, profile=True)
     names = read_operators(target / "profiles.json")
-    expected = {"KEY_SET_JOIN"} if method == "four" else {"HASH_JOIN"}
+    expected = {"KEY_SET_JOIN"} if method in ("four", "five") else {"HASH_JOIN"}
     if method == "one":
         expected.add("HASH_GROUP_BY")
-    if not expected.issubset(names) or (method != "four" and "KEY_SET_JOIN" in names):
+    if not expected.issubset(names) or (method not in ("four", "five") and "KEY_SET_JOIN" in names):
         raise RuntimeError(f"Unexpected plan for {method}/{key_type}: expected {expected}, got {names}")
     if method != "one" and "HASH_GROUP_BY" in names:
         raise RuntimeError(f"Unexpected DISTINCT for {method}/{key_type}: {names}")
     validation = None
-    if method == "three":
+    if method == "five":
+        records = [
+            json.loads(line.split("JOIN_DEDUP_PROFILE\t", 1)[1])
+            for line in (target / "stderr.txt").read_text().splitlines()
+            if "JOIN_DEDUP_PROFILE\t" in line
+        ]
+        direct_inserts = sum(
+            record["stages"].get("build_insert", {}).get("rows", 0)
+            for record in records
+            if record["backend"] == "directset" and record["owner"] == "sink"
+        )
+        if direct_inserts != 2 * BUILD_ROWS:
+            raise RuntimeError(f"Direct key set backend did not process the full Build: {direct_inserts}")
+        retained_keys = sum(
+            record["stages"].get("finalize_setup", {}).get("rows", 0)
+            for record in records
+            if record["backend"] == "directset" and record["owner"] == "global"
+        )
+        if retained_keys != 2 * ndv:
+            raise RuntimeError(f"Direct key set retained an unexpected number of keys: {retained_keys}")
+    if method in PREFILTER_METHODS:
         stages = {}
         prefix = "JOIN_DEDUP_PROFILE\t"
         for line in (target / "stderr.txt").read_text().splitlines():
@@ -164,7 +200,16 @@ def check_plan(args, root, output, join, key_type, ndv, method):
             raise RuntimeError(f"Prefilter did not run for {join}/{key_type}/NDV {ndv}")
         if ndv == 10 and not 0 < saved_rows < dedup_rows / 100:
             raise RuntimeError(f"Prefilter did not reduce saved rows at NDV 10: {stages}")
-        validation = {"dedup_input_rows": dedup_rows, "saved_build_rows": saved_rows}
+        if method == "three_prime":
+            if dedup_rows != 2 * BUILD_ROWS:
+                raise RuntimeError(f"Unbounded prefilter did not process the full Build: {stages}")
+            if not 0 < saved_rows <= 2 * args.threads * ndv:
+                raise RuntimeError(f"Unbounded prefilter retained too many Build rows: {stages}")
+        validation = {
+            "dedup_input_rows": dedup_rows,
+            "saved_build_rows": saved_rows,
+            "unbounded": method == "three_prime",
+        }
         (target / "prefilter_validation.json").write_text(json.dumps(validation, indent=2))
     return sorted(names), validation
 
@@ -174,7 +219,7 @@ def save_results(output, metadata, results):
     with (output / "summary.csv").open("w", newline="") as target:
         writer = csv.writer(target)
         writer.writerow(
-            ("join", "key_type", "ndv", "threads", "baseline_ms", "one_ms", "three_ms", "four_ms", "three_path")
+            ("join", "key_type", "ndv", "threads") + tuple(f"{method}_ms" for method in METHODS) + ("three_path",)
         )
         for result in results:
             writer.writerow(
@@ -185,8 +230,8 @@ def save_results(output, metadata, results):
     lines = [
         metadata["notes"],
         "",
-        "| JOIN | Key | NDV | Threads | Existing ms | 1 ms | 3 ms | 4 ms | 3 path |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---|",
+        "| JOIN | Key | NDV | Threads | Existing ms | 1 ms | 3 ms | 3′ ms | 4 ms | 5 ms | 3 path |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for result in results:
         timings = " | ".join(
@@ -231,17 +276,21 @@ def main():
         "varchar_length": 24,
         "methods_by_key_type": {key_type: METHODS for key_type in KEY_TYPES},
         "notes": (
-            f"Same binary and runner for existing Hash Join and approaches 1/3/4; two batches of {args.runs} "
+            f"Same binary and runner for existing Hash Join and approaches 1/3/3-prime/4/5; two batches of {args.runs} "
             "hot runs per method "
             "with reversed method order in the second batch and rotating first method across cases. "
             "Each batch has its own untimed data loading and one warmup. Medians use unprofiled samples only. "
             "Approach 1 inserts logical DISTINCT; approach 3 uses a bounded integer or string prefilter; "
-            "approach 4 directly probes a retained grouped key set. Both BIGINT and VARCHAR measure "
-            "an explicit baseline with join_build_deduplication='off', disabling all three experimental approaches. "
+            "approach 3-prime uses the same prefilter without table-capacity or string-memory cutoffs "
+            "and grows until the Build ends (allocator memory limits still apply); "
+            "approach 4 directly probes a retained grouped key set; approach 5 directly stores and probes "
+            "unique keys in an open-addressing set, without a grouped or JoinHashTable row store. Both BIGINT and VARCHAR measure "
+            "an explicit baseline with join_build_deduplication='off', disabling all experimental approaches. "
             "VARCHAR keys are zero-padded 24-byte decimal strings. Build-side swapping is disabled. "
             "Plan profiles are collected separately at NDV 10 and 2000000; their times are excluded. "
-            "Those separate approach-3 processes also collect phase counters to verify that the prefilter runs "
-            "for both types and reduces saved Build rows at NDV 10. Timed batches have phase counters disabled. "
+            "Those separate approach-3/3-prime processes also collect phase counters to verify that the prefilter runs "
+            "for both types and reduces saved Build rows at NDV 10. Approach 3-prime must process all Build rows "
+            "at both profile endpoints. Timed batches have phase counters disabled. "
             "These are experiments on the old PoC base, not a comparison with current upstream DuckDB."
         ),
     }
@@ -277,7 +326,9 @@ def main():
                                 if key_type == "bigint"
                                 else "string prefilter + Hash Join"
                             ),
+                            "three_prime": "unbounded key prefilter + Hash Join",
                             "four": "grouped key set lookup",
+                            "five": "direct open-addressing key set lookup",
                         }[method]
                         if ndv in (NDVS[0], NDVS[-1]):
                             plan_operators, validation = check_plan(args, root, output, join, key_type, ndv, method)

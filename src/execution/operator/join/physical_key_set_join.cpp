@@ -3,6 +3,7 @@
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector/vector_writer.hpp"
 #include "duckdb/execution/aggregate_hashtable.hpp"
+#include "duckdb/execution/direct_join_key_set.hpp"
 #include "duckdb/execution/join_dedup_profile.hpp"
 #include "duckdb/main/query_profiler.hpp"
 #include "duckdb/parallel/thread_context.hpp"
@@ -14,7 +15,8 @@ PhysicalKeySetJoin::PhysicalKeySetJoin(PhysicalPlan &physical_plan, LogicalCompa
                                        PhysicalOperator &right)
     : PhysicalComparisonJoin(physical_plan, op, PhysicalOperatorType::KEY_SET_JOIN, std::move(op.conditions),
                              op.join_type, op.estimated_cardinality),
-      projection_map(FillProjectionMap(left, op.left_projection_map)) {
+      projection_map(FillProjectionMap(left, op.left_projection_map)),
+      direct_key_set(JoinDedupProfile::UseDirectKeySet()) {
 	children.push_back(left);
 	children.push_back(right);
 	filter_pushdown = std::move(op.filter_pushdown);
@@ -24,26 +26,35 @@ PhysicalKeySetJoin::PhysicalKeySetJoin(PhysicalPlan &physical_plan, LogicalCompa
 
 class KeySetJoinGlobalState : public GlobalSinkState {
 public:
-	KeySetJoinGlobalState(ClientContext &context, const PhysicalKeySetJoin &op) {
+	KeySetJoinGlobalState(ClientContext &context, const PhysicalKeySetJoin &op)
+	    : profile(op.direct_key_set ? "directset" : "keyset", "global") {
 		if (op.filter_pushdown) {
 			filter_state = op.filter_pushdown->GetGlobalState(context, op);
 		}
 	}
+	idx_t Count() const {
+		return direct_keys ? direct_keys->Count() : (keys ? keys->Count() : 0);
+	}
 
 	mutex combine_lock;
 	unique_ptr<GroupedAggregateHashTable> keys;
+	unique_ptr<DirectJoinKeySet> direct_keys;
 	unique_ptr<JoinFilterGlobalState> filter_state;
 	bool has_null = false;
-	JoinDedupProfile profile {"keyset", "global"};
+	JoinDedupProfile profile;
 };
 
 class KeySetJoinLocalState : public LocalSinkState {
 public:
 	KeySetJoinLocalState(ClientContext &context, const PhysicalKeySetJoin &op, KeySetJoinGlobalState &gstate)
-	    : executor(context, op.conditions[0].GetRHS()) {
+	    : executor(context, op.conditions[0].GetRHS()), profile(op.direct_key_set ? "directset" : "keyset", "sink") {
 		vector<LogicalType> types {op.conditions[0].GetRHS().GetReturnType()};
 		input_keys.Initialize(BufferAllocator::Get(context), types);
-		keys = make_uniq<GroupedAggregateHashTable>(context, BufferAllocator::Get(context), types);
+		if (op.direct_key_set) {
+			direct_keys = make_uniq<DirectJoinKeySet>(context, types[0]);
+		} else {
+			keys = make_uniq<GroupedAggregateHashTable>(context, BufferAllocator::Get(context), types);
+		}
 		if (op.filter_pushdown) {
 			filter_state = op.filter_pushdown->GetLocalState(*gstate.filter_state);
 		}
@@ -52,9 +63,10 @@ public:
 	ExpressionExecutor executor;
 	DataChunk input_keys;
 	unique_ptr<GroupedAggregateHashTable> keys;
+	unique_ptr<DirectJoinKeySet> direct_keys;
 	unique_ptr<JoinFilterLocalState> filter_state;
 	bool has_null = false;
-	JoinDedupProfile profile {"keyset", "sink"};
+	JoinDedupProfile profile;
 };
 
 unique_ptr<GlobalSinkState> PhysicalKeySetJoin::GetGlobalSinkState(ClientContext &context) const {
@@ -88,7 +100,11 @@ SinkResultType PhysicalKeySetJoin::Sink(ExecutionContext &context, DataChunk &ch
 	}
 	{
 		JoinDedupTimer insert(lstate.profile, JoinDedupProfile::BUILD_INSERT, chunk.size());
-		lstate.keys->InsertGroups(lstate.input_keys);
+		if (direct_key_set) {
+			lstate.direct_keys->Insert(lstate.input_keys.data[0]);
+		} else {
+			lstate.keys->InsertGroups(lstate.input_keys);
+		}
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
@@ -100,7 +116,15 @@ SinkCombineResultType PhysicalKeySetJoin::Combine(ExecutionContext &context, Ope
 	{
 		lock_guard<mutex> guard(gstate.combine_lock);
 		gstate.has_null = gstate.has_null || lstate.has_null;
-		if (!gstate.keys) {
+		if (direct_key_set) {
+			if (!gstate.direct_keys) {
+				gstate.direct_keys = std::move(lstate.direct_keys);
+			} else {
+				JoinDedupTimer merge(gstate.profile, JoinDedupProfile::MERGE_SET, lstate.direct_keys->Count());
+				gstate.direct_keys->Combine(*lstate.direct_keys);
+				lstate.direct_keys.reset();
+			}
+		} else if (!gstate.keys) {
 			gstate.keys = std::move(lstate.keys);
 		} else {
 			JoinDedupTimer merge(gstate.profile, JoinDedupProfile::MERGE_SET, lstate.keys->Count());
@@ -119,11 +143,11 @@ SinkCombineResultType PhysicalKeySetJoin::Combine(ExecutionContext &context, Ope
 SinkFinalizeType PhysicalKeySetJoin::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                               OperatorSinkFinalizeInput &input) const {
 	auto &gstate = input.global_state.Cast<KeySetJoinGlobalState>();
-	JoinDedupTimer finalize(gstate.profile, JoinDedupProfile::FINALIZE_SETUP, 0);
+	JoinDedupTimer finalize(gstate.profile, JoinDedupProfile::FINALIZE_SETUP, direct_key_set ? gstate.Count() : 0);
 	if (filter_pushdown) {
 		(void)filter_pushdown->Finalize(context, *gstate.filter_state, *this);
 	}
-	if ((!gstate.keys || gstate.keys->Count() == 0) && EmptyResultIfRHSIsEmpty()) {
+	if (gstate.Count() == 0 && EmptyResultIfRHSIsEmpty()) {
 		return SinkFinalizeType::NO_OUTPUT_POSSIBLE;
 	}
 	return SinkFinalizeType::READY;
@@ -132,8 +156,12 @@ SinkFinalizeType PhysicalKeySetJoin::Finalize(Pipeline &pipeline, Event &event, 
 class KeySetJoinOperatorState : public CachingOperatorState {
 public:
 	KeySetJoinOperatorState(ClientContext &context, const PhysicalKeySetJoin &op)
-	    : executor(context, op.conditions[0].GetLHS()), found(STANDARD_VECTOR_SIZE), selected(STANDARD_VECTOR_SIZE) {
+	    : executor(context, op.conditions[0].GetLHS()), found(STANDARD_VECTOR_SIZE), selected(STANDARD_VECTOR_SIZE),
+	      profile(op.direct_key_set ? "directset" : "keyset", "probe") {
 		input_keys.Initialize(BufferAllocator::Get(context), {op.conditions[0].GetLHS().GetReturnType()});
+		if (!op.direct_key_set) {
+			lookup = make_uniq<AggregateHTLookupState>();
+		}
 		vector<LogicalType> projected_types;
 		for (auto column : op.projection_map) {
 			projected_types.push_back(op.children[0].get().GetTypes()[column]);
@@ -144,11 +172,11 @@ public:
 	ExpressionExecutor executor;
 	DataChunk input_keys;
 	DataChunk empty_probe;
-	AggregateHTLookupState lookup;
+	unique_ptr<AggregateHTLookupState> lookup;
 	SelectionVector found;
 	SelectionVector selected;
 	bool matches[STANDARD_VECTOR_SIZE];
-	JoinDedupProfile profile {"keyset", "probe"};
+	JoinDedupProfile profile;
 };
 
 unique_ptr<OperatorState> PhysicalKeySetJoin::GetOperatorState(ExecutionContext &context) const {
@@ -161,7 +189,7 @@ OperatorResultType PhysicalKeySetJoin::ExecuteInternal(ExecutionContext &context
 	auto &state = state_p.Cast<KeySetJoinOperatorState>();
 	JoinDedupTimer total(state.profile, JoinDedupProfile::PROBE_TOTAL, input.size());
 	const auto &gstate = sink_state->Cast<KeySetJoinGlobalState>();
-	if (!gstate.keys || gstate.keys->Count() == 0) {
+	if (gstate.Count() == 0) {
 		if (EmptyResultIfRHSIsEmpty()) {
 			return OperatorResultType::FINISHED;
 		}
@@ -176,7 +204,9 @@ OperatorResultType PhysicalKeySetJoin::ExecuteInternal(ExecutionContext &context
 	JoinDedupTimer lookup(state.profile, JoinDedupProfile::PROBE_LOOKUP, input.size());
 	auto validity = state.input_keys.data[0].Validity();
 	std::fill_n(state.matches, input.size(), false);
-	const auto found_count = gstate.keys->LookupGroups(state.input_keys, state.lookup, state.found, false);
+	const auto found_count = direct_key_set
+	                             ? gstate.direct_keys->Lookup(state.input_keys.data[0], state.found)
+	                             : gstate.keys->LookupGroups(state.input_keys, *state.lookup, state.found, false);
 	for (idx_t i = 0; i < found_count; i++) {
 		const auto row = state.found.get_index(i);
 		state.matches[row] = validity.IsValid(row);

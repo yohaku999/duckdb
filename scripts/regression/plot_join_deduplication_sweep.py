@@ -16,7 +16,9 @@ STYLES = {
     "baseline": ("#475569", "x", "Existing Hash Join (PoC OFF)"),
     "one": ("#7c3aed", "D", "1: DISTINCT + Hash Join"),
     "three": ("#2563eb", "o", "3: Key prefilter + Hash Join"),
+    "three_prime": ("#059669", "^", "3-prime: No cutoff + Hash Join"),
     "four": ("#d97706", "s", "4: Grouped key-set lookup"),
+    "five": ("#dc2626", "P", "5: Direct key-set lookup"),
 }
 
 
@@ -33,8 +35,12 @@ def draw(records, metadata, output, minimum_ndv):
     present = {method for record in records for method in record["methods"]}
     width = max(8, len(joins) * 4.8)
     fig, axes = plt.subplots(2, len(joins), figsize=(width, 8.8), squeeze=False)
-    fig.subplots_adjust(left=0.09, right=0.97, bottom=0.18, top=0.74, hspace=0.5, wspace=0.25)
-    fig.suptitle("Join build deduplication: existing Hash Join vs 1 / 3 / 4", x=0.09, y=0.98, ha="left", fontsize=15)
+    fig.subplots_adjust(left=0.09, right=0.97, bottom=0.18, top=0.69, hspace=0.5, wspace=0.25)
+    method_names = {"one": "1", "three": "3", "three_prime": "3-prime", "four": "4", "five": "5"}
+    title_methods = " / ".join(name for method, name in method_names.items() if method in present)
+    fig.suptitle(
+        f"Join build deduplication: existing Hash Join vs {title_methods}", x=0.09, y=0.98, ha="left", fontsize=15
+    )
     fig.text(
         0.09,
         0.935,
@@ -97,11 +103,14 @@ def draw(records, metadata, output, minimum_ndv):
     legacy_fallback = any(
         "fallback" in record["methods"].get("three", {}).get("path", "").lower() for record in records
     )
-    note = (
-        "Dashed approach 3 is ordinary Hash Join in this older VARCHAR run (no string prefilter)."
-        if legacy_fallback
-        else "Approach 3 uses bounded thread-local key sets for both BIGINT and VARCHAR."
-    )
+    if legacy_fallback:
+        note = "Dashed approach 3 is ordinary Hash Join in this older VARCHAR run (no string prefilter)."
+    elif "five" in present:
+        note = "3 is bounded; 3-prime has no cutoff; 5 directly probes its key set (BIGINT and VARCHAR)."
+    elif "three_prime" in present:
+        note = "3 is bounded; 3-prime retains all thread-local keys without a cutoff (BIGINT and VARCHAR)."
+    else:
+        note = "Approach 3 uses bounded thread-local key sets for both BIGINT and VARCHAR."
     fig.text(0.09, 0.105, note, fontsize=9)
     fig.text(0.09, 0.075, "Same binary and runner within each JOIN job. Lines connect measured NDVs.", fontsize=9)
     fig.text(0.09, 0.045, "Old PoC base; not a comparison with current upstream DuckDB.", fontsize=9)

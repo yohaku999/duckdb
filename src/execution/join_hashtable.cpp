@@ -34,12 +34,14 @@ class JoinBuildDeduplicationCache {
 public:
 	explicit JoinBuildDeduplicationCache(ClientContext &context, const LogicalType &key_type)
 	    : allocator(BufferAllocator::Get(context)) {
+		const auto unbounded_setting = std::getenv("DUCKDB_JOIN_DEDUP_PREFILTER_UNBOUNDED");
+		unbounded = unbounded_setting && string(unbounded_setting) == "1";
 		auto workers = MaxValue<idx_t>(1, TaskScheduler::GetScheduler(context).NumberOfThreads());
 		auto budget = BufferManager::GetBufferManager(context).GetMaxMemory() / workers / MEMORY_BUDGET_DIVISOR;
 		const auto strings = key_type.InternalType() == PhysicalType::VARCHAR;
 		const auto entry_size = strings ? EntrySize<string_t>() : EntrySize<uint64_t>();
 		string_budget = budget / 2;
-		if (budget < 2 * MIN_CAPACITY * entry_size) {
+		if (!unbounded && budget < 2 * MIN_CAPACITY * entry_size) {
 			enabled = false;
 			return;
 		}
@@ -47,7 +49,7 @@ public:
 		while (maximum_capacity < MAX_CAPACITY && 4 * maximum_capacity * entry_size <= budget) {
 			maximum_capacity *= 2;
 		}
-		capacity = maximum_capacity < INITIAL_CAPACITY ? maximum_capacity : INITIAL_CAPACITY;
+		capacity = unbounded ? INITIAL_CAPACITY : MinValue(maximum_capacity, INITIAL_CAPACITY);
 		if (strings) {
 			string_heap = make_uniq<StringHeap>(allocator);
 			entries = AllocateTable<string_t>(capacity);
@@ -137,12 +139,13 @@ private:
 		if (key.IsInlined()) {
 			return true;
 		}
-		if (key.GetSize() > string_budget || string_heap->AllocationSize() > string_budget - key.GetSize()) {
+		if (!unbounded &&
+		    (key.GetSize() > string_budget || string_heap->AllocationSize() > string_budget - key.GetSize())) {
 			Disable();
 			return false;
 		}
 		key = string_heap->AddString(key);
-		if (string_heap->AllocationSize() > string_budget) {
+		if (!unbounded && string_heap->AllocationSize() > string_budget) {
 			Disable();
 			return false;
 		}
@@ -151,7 +154,7 @@ private:
 
 	template <class KEY>
 	bool Grow() {
-		if (capacity == maximum_capacity) {
+		if (!unbounded && capacity == maximum_capacity) {
 			// Retaining duplicates is safe; the normal join Build still handles them.
 			Disable();
 			return false;
@@ -230,6 +233,7 @@ private:
 	idx_t entry_count = 0;
 	bool seen_null = false;
 	bool enabled = true;
+	bool unbounded = false;
 };
 
 JoinHashTable::SharedState::SharedState()
